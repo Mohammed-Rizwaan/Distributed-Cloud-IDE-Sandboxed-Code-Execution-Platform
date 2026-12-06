@@ -9,6 +9,7 @@ const fileNodeSchema = new mongoose.Schema(
     type: { type: String, enum: ['file', 'directory'], required: true },
     language: { type: String, default: 'plaintext' },
     content: { type: String, default: '' },
+    yjsState: { type: Buffer, default: null },
     sizeBytes: { type: Number, default: 0 },
   },
   { timestamps: true }
