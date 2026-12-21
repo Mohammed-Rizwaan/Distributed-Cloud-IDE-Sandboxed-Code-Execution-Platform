@@ -4,7 +4,8 @@ const workspaceSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true, maxlength: 80 },
     description: { type: String, default: '', maxlength: 300 },
-    ownerId: { type: String, default: 'default-user', index: true },
+    ownerId: { type: String, required: true, index: true },
+    collaboratorIds: { type: [String], default: [], index: true },
     templateSlug: { type: String, required: true, default: 'node-22' },
     status: {
       type: String,
@@ -14,8 +15,8 @@ const workspaceSchema = new mongoose.Schema(
     containerId: { type: String, default: null },
     containerMode: {
       type: String,
-      enum: ['docker', 'local-sandbox'],
-      default: 'local-sandbox',
+      enum: ['docker'],
+      default: 'docker',
     },
     lastAccessedAt: { type: Date, default: Date.now },
   },

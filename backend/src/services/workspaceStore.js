@@ -149,8 +149,11 @@ export async function createWorkspace({
   name,
   description = '',
   templateSlug = 'node-22',
-  ownerId = 'default-user',
+  ownerId,
 }) {
+  if (!ownerId || typeof ownerId !== 'string') {
+    throw new Error('ownerId is required');
+  }
   const template = await getTemplateBySlug(templateSlug);
   if (!template) {
     throw new Error(`Unknown template: ${templateSlug}`);
@@ -183,15 +186,47 @@ export async function createWorkspace({
   return { workspace, files };
 }
 
+export function isWorkspaceOwner(workspace, userId) {
+  if (!workspace || !userId) return false;
+  return String(workspace.ownerId) === String(userId);
+}
+
+export function isWorkspaceMember(workspace, userId) {
+  if (!workspace || !userId) return false;
+  if (isWorkspaceOwner(workspace, userId)) return true;
+  return Array.isArray(workspace.collaboratorIds) &&
+    workspace.collaboratorIds.some((id) => String(id) === String(userId));
+}
+
 /**
- * Lists all workspaces, optionally filtered by ownerId.
+ * Lists all workspaces owned by or shared with the given user.
  *
- * @param {string} [ownerId]
+ * @param {string} userId
  * @returns {Promise<Array>}
  */
-export async function listWorkspaces(ownerId) {
-  const query = ownerId ? { ownerId } : {};
-  return Workspace.find(query).sort({ updatedAt: -1 }).lean();
+export async function listWorkspaces(userId) {
+  if (!userId) return [];
+  return Workspace.find({
+    $or: [{ ownerId: String(userId) }, { collaboratorIds: String(userId) }],
+  })
+    .sort({ updatedAt: -1 })
+    .lean();
+}
+
+export async function addWorkspaceCollaborator(workspaceId, collaboratorUserId) {
+  return Workspace.findByIdAndUpdate(
+    workspaceId,
+    { $addToSet: { collaboratorIds: String(collaboratorUserId) } },
+    { returnDocument: 'after' }
+  ).lean();
+}
+
+export async function removeWorkspaceCollaborator(workspaceId, collaboratorUserId) {
+  return Workspace.findByIdAndUpdate(
+    workspaceId,
+    { $pull: { collaboratorIds: String(collaboratorUserId) } },
+    { returnDocument: 'after' }
+  ).lean();
 }
 
 /**

@@ -19,10 +19,17 @@ if (!mongodbUri) {
   );
 }
 
-const corsOriginRaw = process.env.CORS_ORIGIN || 'http://localhost:5173';
+const corsOriginRaw = process.env.CORS_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173';
 const allowedOrigins = parseAllowedOrigins(corsOriginRaw);
 if (allowedOrigins.length === 0) {
   throw new Error('CORS_ORIGIN must contain at least one allowed origin URL.');
+}
+
+const sessionSecret = (process.env.SESSION_SECRET || '').trim();
+if (sessionSecret.length < 32) {
+  throw new Error(
+    'Missing or weak SESSION_SECRET environment variable (must be at least 32 characters, no default).'
+  );
 }
 
 const runnerUrl = (process.env.RUNNER_URL || '').trim().replace(/\/$/, '');
@@ -42,6 +49,10 @@ export const env = {
   corsOrigin: allowedOrigins[0],
   allowedOrigins,
   mongodbUri,
+  sessionSecret,
+  sessionTtlMs: Number.parseInt(process.env.SESSION_TTL_MS || String(7 * 24 * 60 * 60 * 1000), 10),
+  trustProxy: process.env.TRUST_PROXY === 'true',
+  maxContainersPerUser: Number.parseInt(process.env.MAX_CONTAINERS_PER_USER || '3', 10),
   runnerUrl,
   runnerToken,
   dockerHost:
