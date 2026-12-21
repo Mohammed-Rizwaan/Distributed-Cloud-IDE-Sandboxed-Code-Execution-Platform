@@ -1,17 +1,26 @@
 import path from 'node:path';
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { env } from '../config/env.js';
+import { requireAuth } from '../middleware/requireAuth.js';
+import { User } from '../models/User.js';
+import { sanitizeUser } from '../services/authService.js';
+import { disconnectUserFromWorkspace } from '../ws/wsRouter.js';
 import {
+  addWorkspaceCollaborator,
   createWorkspace,
   deleteWorkspace,
   deleteWorkspaceFile,
   getTemplateBySlug,
   getWorkspace,
+  isWorkspaceMember,
+  isWorkspaceOwner,
   listExecutionSessions,
   listWorkspaceFiles,
   listWorkspaces,
   normalizeWorkspacePath,
   recordExecutionSession,
+  removeWorkspaceCollaborator,
   renameWorkspaceFile,
   updateWorkspace,
   upsertWorkspaceFile,
@@ -21,10 +30,34 @@ import { ptyManager } from '../services/ptyManager.js';
 import { normalizeLF, yjsRelay } from '../ws/yjsRelay.js';
 
 export const workspacesRouter = Router();
+workspacesRouter.use(requireAuth);
+
+async function loadAuthorizedWorkspace(req, res, { ownerOnly = false } = {}) {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    res.status(400).json({ error: 'Invalid workspace ID' });
+    return null;
+  }
+  const workspace = await getWorkspace(req.params.id);
+  if (!workspace) {
+    res.status(404).json({ error: 'Workspace not found' });
+    return null;
+  }
+  if (ownerOnly) {
+    if (!isWorkspaceOwner(workspace, req.user.id)) {
+      res.status(403).json({ error: 'Only the workspace owner can perform this action' });
+      return null;
+    }
+  } else if (!isWorkspaceMember(workspace, req.user.id)) {
+    res.status(403).json({ error: 'You do not have access to this workspace' });
+    return null;
+  }
+  return workspace;
+}
 
 /**
  * Resolves a workspace file path into a safe Docker exec argument array.
- * Supports Node (.js, .mjs, .cjs), Python (.py), and package.json (`npm start`).
+ * Supports Node (.js, .mjs, .cjs), TypeScript (.ts, .mts, .cts), Python (.py),
+ * C++ (.cpp, .cc, .cxx), and package.json (`npm start`).
  * No `.jsx`, no shell string interpolation.
  */
 export function resolveRunCommand(rawFilePath) {
@@ -42,18 +75,30 @@ export function resolveRunCommand(rawFilePath) {
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
     return ['node', rel];
   }
+  if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+    return ['node', '--experimental-strip-types', rel];
+  }
   if (ext === '.py') {
     return ['python3', rel];
   }
+  if (ext === '.cpp' || ext === '.cc' || ext === '.cxx') {
+    return [
+      'sh',
+      '-c',
+      'out="/workspace/.cloudide-run-$$.out"; g++ -std=c++17 -O2 "$1" -o "$out" && "$out"; rc=$?; rm -f "$out"; exit $rc',
+      'cpp-run',
+      rel,
+    ];
+  }
 
   throw new Error(
-    `Unsupported file type "${base}". Runnable types: .js, .mjs, .cjs, .py, package.json.`
+    `Unsupported file type "${base}". Runnable types: .js, .mjs, .cjs, .ts, .py, .cpp, package.json.`
   );
 }
 
 workspacesRouter.get('/', async (req, res, next) => {
   try {
-    const workspaces = await listWorkspaces(req.query.ownerId);
+    const workspaces = await listWorkspaces(req.user.id);
     res.json({ workspaces });
   } catch (err) {
     next(err);
@@ -62,11 +107,16 @@ workspacesRouter.get('/', async (req, res, next) => {
 
 workspacesRouter.post('/', async (req, res, next) => {
   try {
-    const { name, description, templateSlug, ownerId } = req.body || {};
+    const { name, description, templateSlug } = req.body || {};
     if (!name || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Workspace name is required' });
     }
-    const result = await createWorkspace({ name, description, templateSlug, ownerId });
+    const result = await createWorkspace({
+      name,
+      description,
+      templateSlug,
+      ownerId: req.user.id,
+    });
     res.status(201).json(result);
   } catch (err) {
     if (err.message?.startsWith('Unknown template')) {
@@ -78,10 +128,8 @@ workspacesRouter.post('/', async (req, res, next) => {
 
 workspacesRouter.get('/:id', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const files = await listWorkspaceFiles(req.params.id);
     const environment = containerManager.getEnvironment(req.params.id);
     res.json({ workspace, files, environment });
@@ -90,8 +138,25 @@ workspacesRouter.get('/:id', async (req, res, next) => {
   }
 });
 
+workspacesRouter.patch('/:id', async (req, res, next) => {
+  try {
+    const workspace = await loadAuthorizedWorkspace(req, res, { ownerOnly: true });
+    if (!workspace) return;
+    const name = String(req.body?.name || '').trim();
+    if (!name || name.length > 80) {
+      return res.status(400).json({ error: 'Workspace name must be 1-80 characters' });
+    }
+    const updated = await updateWorkspace(req.params.id, { name });
+    res.json({ workspace: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
 workspacesRouter.delete('/:id', async (req, res, next) => {
   try {
+    const workspace = await loadAuthorizedWorkspace(req, res, { ownerOnly: true });
+    if (!workspace) return;
     await ptyManager.killWorkspaceSessions(req.params.id);
     await containerManager.stopEnvironment(req.params.id);
     await containerManager.removeVolume(req.params.id);
@@ -105,12 +170,57 @@ workspacesRouter.delete('/:id', async (req, res, next) => {
   }
 });
 
+workspacesRouter.get('/:id/collaborators', async (req, res, next) => {
+  try {
+    const workspace = await loadAuthorizedWorkspace(req, res, { ownerOnly: true });
+    if (!workspace) return;
+    const ids = (workspace.collaboratorIds || []).filter((id) => mongoose.Types.ObjectId.isValid(id));
+    const users = ids.length > 0 ? await User.find({ _id: { $in: ids } }).lean() : [];
+    res.json({ collaborators: users.map(sanitizeUser) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+workspacesRouter.post('/:id/collaborators', async (req, res, next) => {
+  try {
+    const workspace = await loadAuthorizedWorkspace(req, res, { ownerOnly: true });
+    if (!workspace) return;
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ error: 'Collaborator email is required' });
+    }
+    const targetUser = await User.findOne({ email }).lean();
+    if (!targetUser) {
+      return res.status(404).json({ error: 'No registered user found with that email' });
+    }
+    if (String(targetUser._id) === String(workspace.ownerId)) {
+      return res.status(400).json({ error: 'Workspace owner already has full access' });
+    }
+    const updated = await addWorkspaceCollaborator(req.params.id, String(targetUser._id));
+    res.status(201).json({ collaborator: sanitizeUser(targetUser), workspace: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+workspacesRouter.delete('/:id/collaborators/:userId', async (req, res, next) => {
+  try {
+    const workspace = await loadAuthorizedWorkspace(req, res, { ownerOnly: true });
+    if (!workspace) return;
+    const targetUserId = String(req.params.userId || '').trim();
+    const updated = await removeWorkspaceCollaborator(req.params.id, targetUserId);
+    disconnectUserFromWorkspace(req.params.id, targetUserId);
+    res.json({ removed: true, workspace: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
 workspacesRouter.get('/:id/files', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const files = await listWorkspaceFiles(req.params.id);
     res.json({ files });
   } catch (err) {
@@ -120,10 +230,8 @@ workspacesRouter.get('/:id/files', async (req, res, next) => {
 
 workspacesRouter.put('/:id/files', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const { path: filePath, type, content, language } = req.body || {};
     const normContent = type === 'directory' ? '' : normalizeLF(content ?? '');
     const nodePreview = {
@@ -169,10 +277,8 @@ workspacesRouter.put('/:id/files', async (req, res, next) => {
 
 workspacesRouter.patch('/:id/files/rename', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const { oldPath, newPath } = req.body || {};
     if (!oldPath || !newPath) {
       return res.status(400).json({ error: 'oldPath and newPath are required' });
@@ -198,10 +304,8 @@ workspacesRouter.patch('/:id/files/rename', async (req, res, next) => {
 
 workspacesRouter.delete('/:id/files', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const targetPath = req.query.path || req.body?.path;
     // Cancel pending Yjs saves BEFORE deleting so the old file can never reappear
     yjsRelay.handleFileDeleted(req.params.id, targetPath);
@@ -224,13 +328,13 @@ workspacesRouter.delete('/:id/files', async (req, res, next) => {
 
 workspacesRouter.post('/:id/container/start', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const template = await getTemplateBySlug(workspace.templateSlug);
     const files = await listWorkspaceFiles(req.params.id);
-    await containerManager.spawnEnvironment(req.params.id, template, files);
+    await containerManager.spawnEnvironment(req.params.id, template, files, {
+      ownerId: workspace.ownerId,
+    });
     const safeEnv = containerManager.getEnvironment(req.params.id);
     const updated = await updateWorkspace(req.params.id, {
       status: 'running',
@@ -249,10 +353,8 @@ workspacesRouter.post('/:id/container/start', async (req, res, next) => {
 
 workspacesRouter.post('/:id/container/stop', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     await ptyManager.killWorkspaceSessions(req.params.id);
     await containerManager.stopEnvironment(req.params.id);
     const updated = await updateWorkspace(req.params.id, {
@@ -267,14 +369,14 @@ workspacesRouter.post('/:id/container/stop', async (req, res, next) => {
 
 workspacesRouter.post('/:id/container/restart', async (req, res, next) => {
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     await ptyManager.killWorkspaceSessions(req.params.id);
     const template = await getTemplateBySlug(workspace.templateSlug);
     const files = await listWorkspaceFiles(req.params.id);
-    await containerManager.restartEnvironment(req.params.id, template, files);
+    await containerManager.restartEnvironment(req.params.id, template, files, {
+      ownerId: workspace.ownerId,
+    });
     const safeEnv = containerManager.getEnvironment(req.params.id);
     const updated = await updateWorkspace(req.params.id, {
       status: 'running',
@@ -299,10 +401,8 @@ workspacesRouter.post('/:id/container/restart', async (req, res, next) => {
 workspacesRouter.post('/:id/run', async (req, res, next) => {
   let cmdArray;
   try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
 
     const filePath = req.body?.filePath;
     if (!filePath || typeof filePath !== 'string') {
@@ -317,7 +417,9 @@ workspacesRouter.post('/:id/run', async (req, res, next) => {
 
     const template = await getTemplateBySlug(workspace.templateSlug);
     const files = await listWorkspaceFiles(req.params.id);
-    const wsEnv = await containerManager.spawnEnvironment(req.params.id, template, files);
+    const wsEnv = await containerManager.spawnEnvironment(req.params.id, template, files, {
+      ownerId: workspace.ownerId,
+    });
 
     // Soft workspace size check before starting a Run
     await containerManager.assertWorkspaceSizeWithinLimit(req.params.id, 0);
@@ -480,6 +582,8 @@ workspacesRouter.post('/:id/run', async (req, res, next) => {
 
 workspacesRouter.get('/:id/sessions', async (req, res, next) => {
   try {
+    const workspace = await loadAuthorizedWorkspace(req, res);
+    if (!workspace) return;
     const sessions = await listExecutionSessions(req.params.id);
     res.json({ sessions });
   } catch (err) {
