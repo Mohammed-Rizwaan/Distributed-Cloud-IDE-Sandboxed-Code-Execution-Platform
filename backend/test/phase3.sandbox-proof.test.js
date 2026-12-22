@@ -11,6 +11,7 @@ process.env.CONTAINER_LABEL_SCOPE = 'test';
 process.env.HOST = '127.0.0.1';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'cloudide-sandbox:latest';
+process.env.SESSION_SECRET = 'phase3-test-session-secret-at-least-32-chars!!';
 process.env.PHASE3_SECRET_TOKEN = 'SUPER_SECRET_DO_NOT_LEAK_12345';
 process.env.MAX_RUNS_PER_WORKSPACE = '2';
 process.env.MAX_TOTAL_RUNS = '6';
@@ -57,10 +58,12 @@ async function readNdjsonStream(res) {
     .map((l) => JSON.parse(l));
 }
 
+let testCookie = '';
+
 async function putFile(baseUrl, wsId, filePath, content) {
   const res = await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173', Cookie: testCookie },
     body: JSON.stringify({ path: filePath, type: 'file', content }),
   });
   return res;
@@ -69,7 +72,7 @@ async function putFile(baseUrl, wsId, filePath, content) {
 async function runFile(baseUrl, wsId, filePath, extra = {}) {
   const res = await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173', Cookie: testCookie },
     body: JSON.stringify({ filePath, ...extra }),
   });
   if (res.headers.get('content-type')?.includes('application/x-ndjson')) {
@@ -90,11 +93,23 @@ test('Phase 3 real sandbox proof: ephemeral Run containers, Init, all attacks, T
   const { server, baseUrl, wsUrl } = await startTestServer();
   const report = {};
 
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ name: 'P3User', email: 'p3@example.com', password: 'Password123!' }),
+  });
+  testCookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  const authedFetch = (url, opts = {}) =>
+    fetch(url, {
+      ...opts,
+      headers: { Origin: 'http://localhost:5173', Cookie: testCookie, ...(opts.headers || {}) },
+    });
+
   try {
     // Create Workspace A and Workspace B
     const wsA = (
       await (
-        await fetch(`${baseUrl}/api/workspaces`, {
+        await authedFetch(`${baseUrl}/api/workspaces`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'ws-a', templateSlug: 'node-22' }),
@@ -103,7 +118,7 @@ test('Phase 3 real sandbox proof: ephemeral Run containers, Init, all attacks, T
     ).workspace;
     const wsB = (
       await (
-        await fetch(`${baseUrl}/api/workspaces`, {
+        await authedFetch(`${baseUrl}/api/workspaces`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'ws-b', templateSlug: 'node-22' }),
@@ -113,9 +128,9 @@ test('Phase 3 real sandbox proof: ephemeral Run containers, Init, all attacks, T
 
     const template = await getTemplateBySlug('node-22');
     const envA = (
-      await (await fetch(`${baseUrl}/api/workspaces/${wsA._id}/container/start`, { method: 'POST' })).json()
+      await (await authedFetch(`${baseUrl}/api/workspaces/${wsA._id}/container/start`, { method: 'POST' })).json()
     ).environment;
-    await fetch(`${baseUrl}/api/workspaces/${wsB._id}/container/start`, { method: 'POST' });
+    await authedFetch(`${baseUrl}/api/workspaces/${wsB._id}/container/start`, { method: 'POST' });
 
     // 1. HostConfig.Init: PID 1 is docker-init (reaps zombies)
     const pid1 = await containerManager.execCommand(wsA._id, 'cat /proc/1/comm');
@@ -391,12 +406,12 @@ console.log(JSON.stringify(checks));
     report.roleIsolationAndOrphanCleanup = { removedCount, remainingRunContainers: afterCleanup.length };
 
     // Re-start workspace A container for Terminal tests
-    await fetch(`${baseUrl}/api/workspaces/${wsA._id}/container/start`, { method: 'POST' });
+    await authedFetch(`${baseUrl}/api/workspaces/${wsA._id}/container/start`, { method: 'POST' });
 
     // 14. Terminal disconnect cleanup of `sleep 300 &` + env leak check + fork bomb & memory bomb in Terminal
     const sleepPid = await new Promise((resolve, reject) => {
       const ws = new WebSocket(`${wsUrl}/ws/pty?workspaceId=${wsA._id}&cols=80&rows=24`, {
-        headers: { Origin: 'http://localhost:5173' },
+        headers: { Origin: 'http://localhost:5173', Cookie: testCookie },
       });
       let acc = '';
       const timer = setTimeout(() => {
@@ -430,7 +445,7 @@ console.log(JSON.stringify(checks));
     // Terminal fork bomb & memory bomb, then verify workspace recovers via restart
     await new Promise((resolve, reject) => {
       const ws = new WebSocket(`${wsUrl}/ws/pty?workspaceId=${wsA._id}&cols=80&rows=24`, {
-        headers: { Origin: 'http://localhost:5173' },
+        headers: { Origin: 'http://localhost:5173', Cookie: testCookie },
       });
       let acc = '';
       const timer = setTimeout(() => {
@@ -457,7 +472,7 @@ console.log(JSON.stringify(checks));
     });
 
     // Restart workspace container and verify it's healthy & usable
-    const restartRes = await fetch(`${baseUrl}/api/workspaces/${wsA._id}/container/restart`, {
+    const restartRes = await authedFetch(`${baseUrl}/api/workspaces/${wsA._id}/container/restart`, {
       method: 'POST',
     });
     assert.equal(restartRes.status, 200);

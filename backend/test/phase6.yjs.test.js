@@ -13,6 +13,7 @@ process.env.MONGODB_URI =
 process.env.CONTAINER_LABEL_SCOPE = 'test';
 process.env.HOST = '127.0.0.1';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
+process.env.SESSION_SECRET = 'phase6-test-session-secret-at-least-32-chars!!';
 
 const { connectDatabase, disconnectDatabase } = await import('../src/config/db.js');
 const { createApp } = await import('../src/app.js');
@@ -37,7 +38,7 @@ function startTestServer() {
   });
 }
 
-function createYjsWsClient(url, existingDoc = null) {
+function createYjsWsClient(url, existingDoc = null, cookie = '') {
   const doc = existingDoc || new Y.Doc();
   const yText = doc.getText('content');
   const controls = [];
@@ -68,7 +69,9 @@ function createYjsWsClient(url, existingDoc = null) {
     });
 
     await new Promise((resolve, reject) => {
-      ws = new WebSocket(url, { headers: { Origin: 'http://localhost:5173' } });
+      ws = new WebSocket(url, {
+        headers: { Origin: 'http://localhost:5173', ...(cookie ? { Cookie: cookie } : {}) },
+      });
       ws.binaryType = 'nodebuffer';
       ws.on('open', () => {
         const enc = encoding.createEncoder();
@@ -120,10 +123,22 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
   const { server, baseUrl, wsUrl } = await startTestServer();
   const clients = [];
 
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ name: 'YjsUser', email: 'yjs@example.com', password: 'Password123!' }),
+  });
+  const cookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  const authedFetch = (url, opts = {}) =>
+    fetch(url, {
+      ...opts,
+      headers: { Origin: 'http://localhost:5173', Cookie: cookie, ...(opts.headers || {}) },
+    });
+
   try {
     const wsDoc = (
       await (
-        await fetch(`${baseUrl}/api/workspaces`, {
+        await authedFetch(`${baseUrl}/api/workspaces`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'collab-ws', templateSlug: 'node-22' }),
@@ -135,7 +150,7 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     // 1. Reject bad Origin (403) and missing file (1008)
     await new Promise((resolve) => {
       const bad = new WebSocket(`${wsUrl}/ws/yjs?workspaceId=${wsId}&path=/src/index.js`, {
-        headers: { Origin: 'https://evil.example.com' },
+        headers: { Origin: 'https://evil.example.com', Cookie: cookie },
       });
       bad.on('unexpected-response', (_req, res) => {
         assert.equal(res.statusCode, 403);
@@ -145,22 +160,22 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
 
     const missingCode = await new Promise((resolve) => {
       const bad = new WebSocket(`${wsUrl}/ws/yjs?workspaceId=${wsId}&path=/nope.js`, {
-        headers: { Origin: 'http://localhost:5173' },
+        headers: { Origin: 'http://localhost:5173', Cookie: cookie },
       });
       bad.on('close', (code) => resolve(code));
     });
     assert.equal(missingCode, 1008);
 
     // 2. Seed initial file via REST (with CRLF to prove LF normalization)
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: '/src/shared.js', type: 'file', content: 'line1\r\nline2\r\n' }),
     });
 
     const yjsUrl = `${wsUrl}/ws/yjs?workspaceId=${wsId}&path=${encodeURIComponent('/src/shared.js')}`;
-    const cA = createYjsWsClient(yjsUrl);
-    const cB = createYjsWsClient(yjsUrl);
+    const cA = createYjsWsClient(yjsUrl, null, cookie);
+    const cB = createYjsWsClient(yjsUrl, null, cookie);
     clients.push(cA, cB);
     await cA.connect();
     await cB.connect();
@@ -196,7 +211,7 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     await disconnectDatabase();
     await connectDatabase();
 
-    const cAfterRestart = createYjsWsClient(yjsUrl);
+    const cAfterRestart = createYjsWsClient(yjsUrl, null, cookie);
     clients.push(cAfterRestart);
     await cAfterRestart.connect();
     assert.equal(cAfterRestart.yText.toString(), merged);
@@ -204,7 +219,7 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     await cAfterRestart.disconnect();
 
     // 6. Single source of truth: save through REST (with CRLF), restart, confirm exact LF text loads with NO duplication
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: '/src/shared.js', type: 'file', content: 'REST_SAVED_V2\r\nONLY_ONCE\r\n' }),
@@ -212,7 +227,7 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     await disconnectDatabase();
     await connectDatabase();
 
-    const cAfterRest = createYjsWsClient(yjsUrl);
+    const cAfterRest = createYjsWsClient(yjsUrl, null, cookie);
     clients.push(cAfterRest);
     await cAfterRest.connect();
     assert.equal(cAfterRest.yText.toString(), 'REST_SAVED_V2\nONLY_ONCE\n');
@@ -220,7 +235,7 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     // 7. Delete cancels pending debounced save so deleted file CANNOT reappear
     cAfterRest.doc.transact(() => cAfterRest.yText.insert(0, '// DO NOT RESURRECT\n'), 'local');
     await new Promise((r) => setTimeout(r, 80));
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files?path=${encodeURIComponent('/src/shared.js')}`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files?path=${encodeURIComponent('/src/shared.js')}`, {
       method: 'DELETE',
     });
     await new Promise((r) => setTimeout(r, 750)); // wait past 500ms debounce
@@ -229,18 +244,18 @@ test('Phase 6 real Yjs WebSocket collaboration: simultaneous edits, offline merg
     assert.ok(cAfterRest.controls.some((c) => c.type === 'deleted'));
 
     // 8. Rename cancels pending save on old path and notifies clients
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: '/src/old_name.js', type: 'file', content: 'rename me\n' }),
     });
     const oldUrl = `${wsUrl}/ws/yjs?workspaceId=${wsId}&path=${encodeURIComponent('/src/old_name.js')}`;
-    const cRen = createYjsWsClient(oldUrl);
+    const cRen = createYjsWsClient(oldUrl, null, cookie);
     clients.push(cRen);
     await cRen.connect();
     cRen.doc.transact(() => cRen.yText.insert(0, '// pending before rename\n'), 'local');
     await new Promise((r) => setTimeout(r, 80));
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files/rename`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files/rename`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ oldPath: '/src/old_name.js', newPath: '/src/new_name.js' }),

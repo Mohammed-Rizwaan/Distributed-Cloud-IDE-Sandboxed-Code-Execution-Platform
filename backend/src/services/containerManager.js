@@ -1222,21 +1222,55 @@ export class ContainerManager {
    * Spawns (or reuses) exactly one hardened Docker container with a per-workspace named volume.
    * Syncs provided files from MongoDB into `/workspace` via `docker exec` (no host bind mount).
    */
-  async spawnEnvironment(workspaceId, template, files = []) {
+  async spawnEnvironment(workspaceId, template, files = [], options = {}) {
     const id = String(workspaceId);
     const inflight = this.pendingSpawns.get(id);
     if (inflight) {
       return inflight;
     }
 
-    const promise = this._spawnEnvironmentInternal(id, template, files).finally(() => {
+    const promise = this._spawnEnvironmentInternal(id, template, files, options).finally(() => {
       this.pendingSpawns.delete(id);
     });
     this.pendingSpawns.set(id, promise);
     return promise;
   }
 
-  async _spawnEnvironmentInternal(workspaceId, template, files) {
+  async _enforceUserContainerLimit(ownerId, targetWorkspaceId) {
+    if (!ownerId) return;
+    const limit = env.maxContainersPerUser;
+    if (!Number.isFinite(limit) || limit <= 0) return;
+
+    const owned = [];
+    for (const [wsId, rec] of this.activeEnvironments.entries()) {
+      if (wsId === targetWorkspaceId) continue;
+      if (rec.ownerId === String(ownerId)) {
+        owned.push({ wsId, lastUsedAt: new Date(rec.lastUsedAt || 0).getTime() });
+      }
+    }
+
+    if (owned.length < limit) return;
+
+    // Evict the oldest IDLE container owned by this user; never stop an active one
+    owned.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    for (const candidate of owned) {
+      const hasTerminal = this.getActiveTerminalCount(candidate.wsId) > 0;
+      const hasRun = (this.activeRunCounts.get(candidate.wsId) || 0) > 0;
+      if (!hasTerminal && !hasRun) {
+        await this.stopEnvironment(candidate.wsId);
+        return;
+      }
+    }
+
+    const err = new Error(
+      `All ${limit} of your container slots are currently active. Close a terminal or wait for an active run to finish.`
+    );
+    err.status = 429;
+    throw err;
+  }
+
+  async _spawnEnvironmentInternal(workspaceId, template, files, options = {}) {
+    const ownerId = options.ownerId ? String(options.ownerId) : null;
     await this.requireDocker();
     await this.ensureSandboxImage();
     const volumeName = await this.ensureWorkspaceVolume(workspaceId);
@@ -1260,12 +1294,19 @@ export class ContainerManager {
       const existingRecord = this.activeEnvironments.get(workspaceId);
       const now = new Date().toISOString();
       const record = existingRecord
-        ? { ...existingRecord, containerId: reusable.Id, volumeName, lastUsedAt: now }
+        ? {
+            ...existingRecord,
+            ownerId: ownerId || existingRecord.ownerId || null,
+            containerId: reusable.Id,
+            volumeName,
+            lastUsedAt: now,
+          }
         : {
             containerId: reusable.Id,
             volumeName,
             mode: 'docker',
             workspaceId,
+            ownerId,
             scope: env.containerLabelScope,
             image: env.sandboxImage,
             createdAt: now,
@@ -1277,6 +1318,8 @@ export class ContainerManager {
       }
       return record;
     }
+
+    await this._enforceUserContainerLimit(ownerId, workspaceId);
 
     const limits = template?.resourceLimits || {};
     const shortId = workspaceId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
@@ -1338,6 +1381,7 @@ export class ContainerManager {
       volumeName,
       mode: 'docker',
       workspaceId,
+      ownerId,
       scope: env.containerLabelScope,
       image: env.sandboxImage,
       securityPolicy: {
@@ -1366,9 +1410,9 @@ export class ContainerManager {
    * Restarts the workspace container attached to the same Docker named volume.
    * Useful to recover cleanly after heavy Terminal resource abuse (e.g. fork/memory bomb).
    */
-  async restartEnvironment(workspaceId, template, files = []) {
+  async restartEnvironment(workspaceId, template, files = [], options = {}) {
     await this.stopEnvironment(workspaceId);
-    return this.spawnEnvironment(workspaceId, template, files);
+    return this.spawnEnvironment(workspaceId, template, files, options);
   }
 
   /**

@@ -6,7 +6,7 @@
  * @returns {string}
  */
 export function getWsUrl(wsPath) {
-  const configured = import.meta.env.VITE_WS_URL;
+  const configured = import.meta.env.DEV ? '' : import.meta.env.VITE_WS_URL;
   if (configured) {
     return `${configured.replace(/\/$/, '')}${wsPath}`;
   }

@@ -10,6 +10,7 @@ process.env.CONTAINER_LABEL_SCOPE = 'test';
 process.env.HOST = '127.0.0.1';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'cloudide-sandbox:latest';
+process.env.SESSION_SECRET = 'phase5-test-session-secret-at-least-32-chars!!';
 
 const { connectDatabase, disconnectDatabase } = await import('../src/config/db.js');
 const { createApp } = await import('../src/app.js');
@@ -33,9 +34,11 @@ function startTestServer() {
   });
 }
 
-function createJsonRpcWsClient(url) {
+function createJsonRpcWsClient(url, cookie = '') {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers: { Origin: 'http://localhost:5173' } });
+    const ws = new WebSocket(url, {
+      headers: { Origin: 'http://localhost:5173', ...(cookie ? { Cookie: cookie } : {}) },
+    });
     let nextId = 1;
     const pending = new Map();
     const diagWaiters = [];
@@ -114,10 +117,22 @@ test('Phase 5 real containerized LSPs: TS 6.0.3 cross-file import completion, di
   let tsClient = null;
   let pyClient = null;
 
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ name: 'LspUser', email: 'lsp@example.com', password: 'Password123!' }),
+  });
+  const cookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  const authedFetch = (url, opts = {}) =>
+    fetch(url, {
+      ...opts,
+      headers: { Origin: 'http://localhost:5173', Cookie: cookie, ...(opts.headers || {}) },
+    });
+
   try {
     const wsDoc = (
       await (
-        await fetch(`${baseUrl}/api/workspaces`, {
+        await authedFetch(`${baseUrl}/api/workspaces`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'lsp-real-ws', templateSlug: 'node-22' }),
@@ -126,10 +141,10 @@ test('Phase 5 real containerized LSPs: TS 6.0.3 cross-file import completion, di
     ).workspace;
     const wsId = wsDoc._id;
 
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/container/start`, { method: 'POST' });
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/container/start`, { method: 'POST' });
 
     // Add a brand-new exported function to /src/utils.js (do NOT add any hidden config files)
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -141,7 +156,8 @@ test('Phase 5 real containerized LSPs: TS 6.0.3 cross-file import completion, di
 
     // 1. Connect real typescript-language-server over /ws/lsp
     tsClient = await createJsonRpcWsClient(
-      `${wsUrl}/ws/lsp?workspaceId=${wsId}&language=javascript`
+      `${wsUrl}/ws/lsp?workspaceId=${wsId}&language=javascript`,
+      cookie
     );
     const initRes = await tsClient.request('initialize', {
       processId: null,
@@ -257,7 +273,7 @@ test('Phase 5 real containerized LSPs: TS 6.0.3 cross-file import completion, di
     assert.equal(tsRemaining.length, 0, 'Closing browser/WS must remove LSP container');
 
     // 6. Connect real pyright-langserver for Python completions and errors
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -268,7 +284,8 @@ test('Phase 5 real containerized LSPs: TS 6.0.3 cross-file import completion, di
     });
 
     pyClient = await createJsonRpcWsClient(
-      `${wsUrl}/ws/lsp?workspaceId=${wsId}&language=python`
+      `${wsUrl}/ws/lsp?workspaceId=${wsId}&language=python`,
+      cookie
     );
     await pyClient.request('initialize', {
       processId: null,

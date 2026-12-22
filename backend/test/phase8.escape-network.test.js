@@ -8,6 +8,7 @@ process.env.CONTAINER_LABEL_SCOPE = 'test';
 process.env.HOST = '127.0.0.1';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'cloudide-sandbox:latest';
+process.env.SESSION_SECRET = 'phase8-test-session-secret-at-least-32-chars!!';
 
 const { connectDatabase, disconnectDatabase } = await import('../src/config/db.js');
 const { containerManager } = await import('../src/services/containerManager.js');
@@ -26,6 +27,7 @@ test('Phase 8 real container escape and lateral network isolation checks', async
     const { workspace, files } = await createWorkspace({
       name: 'phase8-escape-check',
       templateSlug: 'node-22',
+      ownerId: 'phase8-test-owner',
     });
     wsId = String(workspace._id);
     const template = await getTemplateBySlug('node-22');

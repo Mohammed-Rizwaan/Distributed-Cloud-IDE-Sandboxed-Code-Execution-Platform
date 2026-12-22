@@ -1,0 +1,19 @@
+{
+  "name": "cloud-ide-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Distributed Cloud IDE & Sandboxed Code Execution Platform",
+  "type": "module",
+  "scripts": {
+    "dev:full": "node scripts/dev-full.mjs",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "test": "npm --prefix backend test",
+    "build": "npm --prefix frontend run build",
+    "test:demo": "node scripts/test-demo.mjs",
+    "test:ui": "node --test frontend/test/offline.browser.test.mjs frontend/test/offlineRunner.test.mjs frontend/test/e2e.ui.test.mjs",
+    "test:compose": "node --test frontend/test/e2e.compose.test.mjs",
+    "test:all": "npm --prefix backend test && npm --prefix frontend run build && npm run test:ui"
+  }
+}

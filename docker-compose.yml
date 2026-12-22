@@ -1,0 +1,127 @@
+services:
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    volumes:
+      - mongo_compose_data:/data/db
+    networks:
+      - control-plane
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  sandbox-image:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile.sandbox
+    image: cloudide-sandbox:latest
+    command: ["echo", "Sandbox image ready"]
+    restart: "no"
+
+  # Internal script-execution microservice: NOT reachable from the browser, NO published port.
+  # Receives Docker socket ONLY to spawn/destroy hardened ephemeral run containers.
+  runner:
+    build:
+      context: .
+      dockerfile: runner/Dockerfile
+    restart: unless-stopped
+    environment:
+      RUNNER_PORT: 5000
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN environment variable is required}
+      DOCKER_HOST: unix:///var/run/docker.sock
+      SANDBOX_IMAGE: cloudide-sandbox:latest
+      CONTAINER_LABEL_SCOPE: compose
+      MAX_RUNS_PER_WORKSPACE: 2
+      MAX_TOTAL_RUNS: 6
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    networks:
+      - runner-plane
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Control-plane backend: NO published port (reached only through Nginx on 127.0.0.1:8080).
+  # Still mounts /var/run/docker.sock for workspace containers, LSP containers, and PTY terminals.
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4000
+      NODE_ENV: production
+      TRUST_PROXY: "true"
+      CORS_ORIGIN: http://127.0.0.1:8080,http://localhost:8080
+      MONGODB_URI: mongodb://mongo:27017/cloud-ide-compose
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET environment variable is required}
+      DOCKER_HOST: unix:///var/run/docker.sock
+      DOCKER_BIN: docker
+      SANDBOX_IMAGE: cloudide-sandbox:latest
+      CONTAINER_LABEL_SCOPE: compose
+      RUNNER_URL: http://runner:5000
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN environment variable is required}
+      MAX_RUNS_PER_WORKSPACE: 2
+      MAX_TOTAL_RUNS: 6
+      MAX_WORKSPACE_BYTES: 104857600
+      MAX_LSP_CONTAINERS: 4
+      LSP_MEMORY_MB: 512
+      LSP_PIDS_LIMIT: 128
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      mongo:
+        condition: service_healthy
+      sandbox-image:
+        condition: service_completed_successfully
+      runner:
+        condition: service_healthy
+    networks:
+      - control-plane
+      - runner-plane
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: /api
+        VITE_WS_URL: ""
+    restart: unless-stopped
+    networks:
+      - control-plane
+
+  # ONLY published port in the entire stack, bound strictly to 127.0.0.1 (no login yet).
+  reverse-proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+      - frontend
+    networks:
+      - control-plane
+
+volumes:
+  mongo_compose_data:
+
+networks:
+  control-plane:
+    driver: bridge
+  runner-plane:
+    driver: bridge
+    internal: true

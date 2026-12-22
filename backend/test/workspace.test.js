@@ -11,6 +11,7 @@ process.env.CONTAINER_LABEL_SCOPE = 'test';
 process.env.HOST = '127.0.0.1';
 process.env.CORS_ORIGIN = 'http://localhost:5173';
 process.env.SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'cloudide-sandbox:latest';
+process.env.SESSION_SECRET = 'ws-test-session-secret-at-least-32-chars!!';
 if (!process.env.DOCKER_BIN) {
   process.env.DOCKER_BIN =
     process.platform === 'win32'
@@ -104,6 +105,18 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
   const { server, baseUrl, wsUrl } = await startTestServer();
   let wsId = null;
 
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    body: JSON.stringify({ name: 'WsTestUser', email: 'wstest@example.com', password: 'Password123!' }),
+  });
+  const cookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  const authedFetch = (url, opts = {}) =>
+    fetch(url, {
+      ...opts,
+      headers: { Origin: 'http://localhost:5173', Cookie: cookie, ...(opts.headers || {}) },
+    });
+
   try {
     // 1. Health check
     const health = await (await fetch(`${baseUrl}/api/health`)).json();
@@ -127,22 +140,20 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
       });
     });
 
-    const badWsMsg = await new Promise((resolve, reject) => {
+    const badWsStatus = await new Promise((resolve, reject) => {
       const ws = new WebSocket(`${wsUrl}/ws/pty?workspaceId=not-an-id`, {
-        headers: { Origin: 'http://localhost:5173' },
+        headers: { Origin: 'http://localhost:5173', Cookie: cookie },
       });
-      ws.on('message', (data) => {
-        resolve(JSON.parse(data.toString('utf8')));
-        ws.close();
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode);
       });
       ws.on('error', reject);
     });
-    assert.equal(badWsMsg.type, 'error');
-    assert.match(badWsMsg.error, /Invalid workspaceId/i);
+    assert.equal(badWsStatus, 400);
 
     // 3. Create workspace & verify file persists across DB reconnect
     const created = await (
-      await fetch(`${baseUrl}/api/workspaces`, {
+      await authedFetch(`${baseUrl}/api/workspaces`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: 'phase2-real-ws', templateSlug: 'node-22' }),
@@ -152,12 +163,12 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
 
     await disconnectDatabase();
     await connectDatabase();
-    const afterRestart = await (await fetch(`${baseUrl}/api/workspaces/${wsId}/files`)).json();
+    const afterRestart = await (await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`)).json();
     assert.ok(afterRestart.files.some((f) => f.path === '/src/index.js'));
 
     // 4. Start container & confirm Docker named volume (NOT host bind mount)
     const start1 = await (
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/container/start`, { method: 'POST' })
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/container/start`, { method: 'POST' })
     ).json();
     const containerId = start1.environment.containerId;
     const volumeName = start1.environment.volumeName;
@@ -173,7 +184,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
 
     // 5. Starter Node ES module prints greeting
     const nodeRunEvents = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/src/index.js' }),
@@ -187,7 +198,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
 
     // 6. package.json runs `npm start`
     const npmEvents = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/package.json' }),
@@ -201,7 +212,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
     );
 
     // 7. Python file runs
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -211,7 +222,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
       }),
     });
     const pyEvents = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/hello.py' }),
@@ -221,8 +232,49 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
     assert.match(pyEvents.filter((e) => e.type === 'stdout').map((e) => e.data).join(''), /PY_STDOUT_OK/);
     assert.match(pyEvents.filter((e) => e.type === 'stderr').map((e) => e.data).join(''), /PY_STDERR_OK/);
 
+    // 7b. TypeScript (.ts) and C++ (.cpp) execute cleanly inside hardened containers
+    const tsPut = await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: '/typed.ts',
+        type: 'file',
+        content: 'const msg: string = "TS_RUN_OK";\nconsole.log(msg);\n',
+      }),
+    });
+    assert.equal(tsPut.status, 200);
+    const tsEvents = await readNdjsonStream(
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: '/typed.ts' }),
+      })
+    );
+    assert.equal(tsEvents.find((e) => e.type === 'done').exitCode, 0);
+    assert.match(tsEvents.filter((e) => e.type === 'stdout').map((e) => e.data).join(''), /TS_RUN_OK/);
+
+    const cppPut = await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: '/hello.cpp',
+        type: 'file',
+        content: '#include <iostream>\nint main() { std::cout << "CPP_RUN_OK" << std::endl; return 0; }\n',
+      }),
+    });
+    assert.equal(cppPut.status, 200);
+    const cppEvents = await readNdjsonStream(
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: '/hello.cpp' }),
+      })
+    );
+    assert.equal(cppEvents.find((e) => e.type === 'done').exitCode, 0);
+    assert.match(cppEvents.filter((e) => e.type === 'stdout').map((e) => e.data).join(''), /CPP_RUN_OK/);
+
     // 8. Unsupported file types (including .jsx) return 400
-    const jsxRes = await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+    const jsxRes = await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filePath: '/App.jsx' }),
@@ -231,7 +283,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
     assert.match((await jsxRes.json()).error, /Unsupported file type/i);
 
     // 9. Rename and Delete sync into container volume
-    const renRes = await fetch(`${baseUrl}/api/workspaces/${wsId}/files/rename`, {
+    const renRes = await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files/rename`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ oldPath: '/hello.py', newPath: '/renamed.py' }),
@@ -243,7 +295,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
     );
     assert.match(checkRen.stdout, /RENAMED_OK/);
 
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files?path=${encodeURIComponent('/renamed.py')}`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files?path=${encodeURIComponent('/renamed.py')}`, {
       method: 'DELETE',
     });
     const checkDel = await containerManager.execCommand(
@@ -254,7 +306,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
 
     // 10. Symlink attack inside /workspace is blocked when saving from IDE
     await containerManager.execCommand(wsId, 'ln -s /etc/passwd /workspace/evil_link.js');
-    const symRes = await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    const symRes = await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: '/evil_link.js', type: 'file', content: 'pwned' }),
@@ -264,7 +316,7 @@ test('Phase 1 + Phase 2 real MongoDB & Docker suite: volumes, symlink defense, E
     await containerManager.execCommand(wsId, 'rm -f /workspace/evil_link.js');
 
     // 11. Detached child + infinite loop: timeout kills BOTH parent and detached child
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -283,7 +335,7 @@ while (true) {}
       }),
     });
     const loopEvents = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/detached_loop.js', timeoutMs: 800 }),
@@ -305,7 +357,7 @@ while (true) {}
 
     // Next Run still works cleanly
     const afterLoop = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/src/index.js' }),
@@ -314,7 +366,7 @@ while (true) {}
     assert.equal(afterLoop.find((e) => e.type === 'done').exitCode, 0);
 
     // 12. Two concurrent Runs on same workspace do not interfere
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -324,14 +376,14 @@ while (true) {}
       }),
     });
     const [rSlow, rFast] = await Promise.all([
-      fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/detached_loop.js', timeoutMs: 1200 }),
       }).then(readNdjsonStream),
       new Promise((r) => setTimeout(r, 200))
         .then(() =>
-          fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+          authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ filePath: '/fast.js' }),
@@ -348,7 +400,7 @@ while (true) {}
     assert.match(envCheck.stdout, /NOT_VISIBLE/);
 
     // 14. Output limit terminates runaway output
-    await fetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
+    await authedFetch(`${baseUrl}/api/workspaces/${wsId}/files`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -358,7 +410,7 @@ while (true) {}
       }),
     });
     const floodEvents = await readNdjsonStream(
-      await fetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
+      await authedFetch(`${baseUrl}/api/workspaces/${wsId}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: '/flood.js', maxOutputBytes: 4096, timeoutMs: 5000 }),
@@ -369,7 +421,7 @@ while (true) {}
     // 15. Real WebSocket /ws/pty via node-pty running `docker exec -it ... /bin/bash`
     const termOutput = await new Promise((resolve, reject) => {
       const ws = new WebSocket(`${wsUrl}/ws/pty?workspaceId=${wsId}&cols=80&rows=24`, {
-        headers: { Origin: 'http://localhost:5173' },
+        headers: { Origin: 'http://localhost:5173', Cookie: cookie },
       });
       let acc = '';
       const timer = setTimeout(() => {
@@ -406,7 +458,7 @@ while (true) {}
     assert.match(termOutput, /sandbox/);
 
     // 16. Deleting workspace removes its container AND its Docker volume
-    const delWsRes = await fetch(`${baseUrl}/api/workspaces/${wsId}`, { method: 'DELETE' });
+    const delWsRes = await authedFetch(`${baseUrl}/api/workspaces/${wsId}`, { method: 'DELETE' });
     assert.equal(delWsRes.status, 200);
     const volCheck = await containerManager.dockerRequest('GET', `/volumes/${encodeURIComponent(volumeName)}`);
     assert.equal(volCheck.status, 404, 'Docker volume must be removed when workspace is deleted');
