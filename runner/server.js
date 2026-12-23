@@ -120,22 +120,10 @@ function resolveRunCommand(rawFilePath) {
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
     return ['node', rel];
   }
-  if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
-    return ['node', '--experimental-strip-types', rel];
-  }
   if (ext === '.py') {
     return ['python3', rel];
   }
-  if (ext === '.cpp' || ext === '.cc' || ext === '.cxx') {
-    return [
-      'sh',
-      '-c',
-      'out="/workspace/.cloudide-run-$$.out"; g++ -std=c++17 -O2 "$1" -o "$out" && "$out"; rc=$?; rm -f "$out"; exit $rc',
-      'cpp-run',
-      rel,
-    ];
-  }
-  throw new Error(`Unsupported file type "${base}". Runnable types: .js, .mjs, .cjs, .ts, .py, .cpp, package.json.`);
+  throw new Error(`Unsupported file type "${base}". Runnable types: .js, .mjs, .cjs, .py, package.json.`);
 }
 
 function buildOwnHardenedHostConfig(volumeName) {
