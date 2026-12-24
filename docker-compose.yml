@@ -58,10 +58,8 @@ services:
       HOST: 0.0.0.0
       PORT: 4000
       NODE_ENV: production
-      TRUST_PROXY: "true"
       CORS_ORIGIN: http://127.0.0.1:8080,http://localhost:8080
       MONGODB_URI: mongodb://mongo:27017/cloud-ide-compose
-      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET environment variable is required}
       DOCKER_HOST: unix:///var/run/docker.sock
       DOCKER_BIN: docker
       SANDBOX_IMAGE: cloudide-sandbox:latest
