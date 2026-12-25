@@ -3,6 +3,11 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
+ARG VITE_API_URL=/api
+ARG VITE_WS_URL=
+ENV VITE_API_URL=$VITE_API_URL \
+    VITE_WS_URL=$VITE_WS_URL \
+    NODE_OPTIONS=--max-old-space-size=4096
 RUN npm run build
 
 FROM nginx:1.27-alpine

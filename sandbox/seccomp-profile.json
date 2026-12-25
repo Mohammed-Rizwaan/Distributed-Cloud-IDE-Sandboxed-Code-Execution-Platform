@@ -17,7 +17,7 @@
       "names": [
         "read", "write", "open", "openat", "close", "stat", "fstat", "lstat",
         "newfstatat", "poll", "ppoll", "lseek", "mmap", "mprotect", "munmap",
-        "brk", "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "rt_sigsuspend",
+        "brk", "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "rt_sigsuspend", "rt_sigtimedwait",
         "ioctl", "pread64", "pwrite64", "readv", "writev", "access", "faccessat",
         "faccessat2", "pipe", "pipe2", "select", "pselect6", "sched_yield",
         "mremap", "msync", "mincore", "madvise", "dup", "dup2", "dup3",
@@ -40,7 +40,7 @@
         "eventfd", "eventfd2", "signalfd", "signalfd4", "timerfd_create",
         "timerfd_settime", "timerfd_gettime", "clock_gettime", "clock_getres",
         "getrandom", "memfd_create", "arch_prctl", "statfs", "fstatfs", "statx",
-        "copy_file_range", "splice", "tee", "io_uring_setup", "rseq", "prctl"
+        "copy_file_range", "splice", "tee", "rseq", "prctl"
       ],
       "action": "SCMP_ACT_ALLOW"
     },

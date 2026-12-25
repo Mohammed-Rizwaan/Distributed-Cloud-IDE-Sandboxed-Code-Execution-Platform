@@ -5,24 +5,30 @@ import { seedTemplates } from './services/workspaceStore.js';
 import { containerManager } from './services/containerManager.js';
 import { createApp } from './app.js';
 import { attachWebSocketRouter } from './ws/wsRouter.js';
+import { yjsRelay } from './ws/yjsRelay.js';
 
 async function bootstrap() {
   const dbInfo = await connectDatabase();
   await seedTemplates();
-  const dockerReady = await containerManager.pingDocker();
+
+  await containerManager.requireDocker();
+  await containerManager.ensureSandboxImage();
+  const orphansRemoved = await containerManager.cleanupOrphans();
+  containerManager.startIdleReaper();
 
   const app = createApp();
   const server = http.createServer(app);
   attachWebSocketRouter(server);
 
-  server.listen(env.port, () => {
+  server.listen(env.port, env.host, () => {
     console.log(
-      `[cloud-ide-backend] Listening on http://localhost:${env.port} | DB: ${dbInfo.mode} | Sandbox: ${dockerReady ? 'docker' : 'local-sandbox'} | WS: /ws/pty, /ws/lsp, /ws/yjs, /ws/exec`
+      `[cloud-ide-backend] Listening on http://${env.host}:${env.port} | DB: ${dbInfo.dbName} | Sandbox: docker (${env.sandboxImage}, scope=${env.containerLabelScope}, orphansRemoved=${orphansRemoved}) | WS: /ws/pty (Phase 2), /ws/lsp, /ws/yjs`
     );
   });
 
   const shutdown = async (signal) => {
     console.log(`[cloud-ide-backend] Received ${signal}, shutting down gracefully...`);
+    await yjsRelay.flushAll();
     await containerManager.cleanupAll();
     await disconnectDatabase();
     server.close(() => {
@@ -35,6 +41,6 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  console.error('[cloud-ide-backend] Fatal startup error:', err);
+  console.error('[cloud-ide-backend] Fatal startup error:', err.message);
   process.exit(1);
 });

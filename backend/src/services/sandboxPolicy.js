@@ -84,11 +84,13 @@ export function loadSeccompProfile() {
  * Builds hardened Docker HostConfig enforcing Linux cgroups v2, namespaces,
  * read-only rootfs, tmpfs scratch space, dropped capabilities, and seccomp-bpf.
  *
- * @param {string} workspaceDir
+ * Mounts a per-workspace Docker named volume at /workspace (no host bind mounts).
+ *
+ * @param {string} volumeName
  * @param {object} [resourceLimits={}]
  * @returns {object}
  */
-export function buildHardenedHostConfig(workspaceDir, resourceLimits = {}) {
+export function buildHardenedHostConfig(volumeName, resourceLimits = {}) {
   const memoryMb = Math.min(Math.max(resourceLimits.memoryMb || env.defaultMemoryMb, 32), 1024);
   const memoryBytes = memoryMb * 1024 * 1024;
   const cpuPeriod = 100000;
@@ -99,15 +101,15 @@ export function buildHardenedHostConfig(workspaceDir, resourceLimits = {}) {
   const seccomp = loadSeccompProfile();
 
   return {
-    Binds: [`${workspaceDir}:/workspace:rw`],
+    Binds: [`${volumeName}:/workspace:rw`],
     Memory: memoryBytes,
     MemorySwap: memoryBytes, // Disable swap so OOM hits hard limit cleanly
-    NanoCpus: Math.floor((cpuQuota / cpuPeriod) * 1e9),
     CpuPeriod: cpuPeriod,
     CpuQuota: cpuQuota,
     CpuShares: 512,
     PidsLimit: pidsLimit,
     OomKillDisable: false,
+    Init: true,
     Privileged: false,
     ReadonlyRootfs: true,
     Tmpfs: {
@@ -134,6 +136,39 @@ export function buildHardenedHostConfig(workspaceDir, resourceLimits = {}) {
       Type: 'json-file',
       Config: { 'max-size': '5m', 'max-file': '2' },
     },
+  };
+}
+
+/**
+ * Builds hardened Docker HostConfig for a dedicated Language Server (LSP) container.
+ * Uses the exact same hardening as `buildHardenedHostConfig`, except:
+ * - Mounts `/workspace` READ-ONLY (`:ro`) so the language server can never mutate user files.
+ * - Applies LSP-specific memory (capped at 1024 MB) and PID limits without changing Run/Terminal limits.
+ *
+ * @param {string} volumeName
+ * @returns {object}
+ */
+export function buildLspHostConfig(volumeName) {
+  const base = buildHardenedHostConfig(volumeName, {
+    memoryMb: Math.min(env.lspMemoryMb, 1024),
+    cpuQuota: 100000,
+    pidsLimit: Math.min(env.lspPidsLimit, 256),
+    networkDisabled: true,
+  });
+  return {
+    ...base,
+    Binds: [`${volumeName}:/workspace:ro`],
+    Tmpfs: {
+      '/tmp': 'rw,noexec,nosuid,size=128m',
+      '/var/tmp': 'rw,noexec,nosuid,size=32m',
+    },
+    Ulimits: [
+      { Name: 'nofile', Soft: 512, Hard: 1024 },
+      { Name: 'nproc', Soft: base.PidsLimit, Hard: base.PidsLimit },
+      { Name: 'fsize', Soft: 32 * 1024 * 1024, Hard: 32 * 1024 * 1024 },
+      { Name: 'core', Soft: 0, Hard: 0 },
+    ],
+    AutoRemove: false,
   };
 }
 

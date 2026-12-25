@@ -6,8 +6,8 @@ const executionSessionSchema = new mongoose.Schema(
     containerId: { type: String, required: true },
     mode: {
       type: String,
-      enum: ['docker', 'local-sandbox'],
-      default: 'local-sandbox',
+      enum: ['docker'],
+      default: 'docker',
     },
     status: {
       type: String,
