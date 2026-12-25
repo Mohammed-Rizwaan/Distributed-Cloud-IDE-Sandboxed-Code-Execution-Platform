@@ -6,7 +6,7 @@
  * @returns {string}
  */
 export function getWsUrl(wsPath) {
-  const configured = import.meta.env.DEV ? '' : import.meta.env.VITE_WS_URL;
+  const configured = import.meta.env.VITE_WS_URL;
   if (configured) {
     return `${configured.replace(/\/$/, '')}${wsPath}`;
   }
@@ -15,16 +15,14 @@ export function getWsUrl(wsPath) {
 }
 
 /**
- * WebSocket JSON-RPC 2.0 LSP client bridging Monaco Editor with the real
- * containerized language server via `/ws/lsp`.
+ * Lightweight WebSocket JSON-RPC 2.0 LSP client bridging Monaco Editor
+ * with the backend /ws/lsp proxy for completions, hover, and live diagnostics.
  */
 export class LspClient {
-  constructor({ workspaceId, language, onDiagnostics, onStatus, onOpen }) {
-    this.workspaceId = workspaceId;
+  constructor({ language, onDiagnostics, onStatus }) {
     this.language = language;
     this.onDiagnostics = onDiagnostics;
     this.onStatus = onStatus;
-    this.onOpen = onOpen;
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -34,39 +32,21 @@ export class LspClient {
 
   connect() {
     this.disconnect();
-    if (!this.workspaceId) return;
-    if (this.language !== 'javascript' && this.language !== 'typescript' && this.language !== 'python') {
-      this.onStatus?.('unsupported');
-      return;
-    }
-
-    const url = getWsUrl(
-      `/ws/lsp?workspaceId=${encodeURIComponent(this.workspaceId)}&language=${encodeURIComponent(this.language)}`
-    );
+    const url = getWsUrl(`/ws/lsp?language=${encodeURIComponent(this.language)}`);
     this.ws = new WebSocket(url);
 
     this.ws.onopen = () => {
       this.connected = true;
-      this.onStatus?.('connecting');
+      this.onStatus?.('connected');
       this.request('initialize', {
         processId: null,
         rootUri: 'file:///workspace',
-        capabilities: {
-          textDocument: {
-            completion: { completionItem: { snippetSupport: false } },
-            hover: { contentFormat: ['markdown', 'plaintext'] },
-            publishDiagnostics: {},
-          },
-        },
+        capabilities: {},
       })
         .then(() => {
           this.notify('initialized', {});
-          this.onStatus?.('connected');
-          this.onOpen?.();
         })
-        .catch(() => {
-          this.onStatus?.('error');
-        });
+        .catch(() => {});
     };
 
     this.ws.onmessage = (event) => {
@@ -132,19 +112,13 @@ export class LspClient {
     });
   }
 
-  didClose(uri) {
-    this.notify('textDocument/didClose', {
-      textDocument: { uri },
-    });
-  }
-
   async complete(uri, line, character) {
     try {
       const res = await this.request('textDocument/completion', {
         textDocument: { uri },
         position: { line, character },
       });
-      return Array.isArray(res) ? res : (res?.items || []);
+      return res?.items || [];
     } catch {
       return [];
     }
