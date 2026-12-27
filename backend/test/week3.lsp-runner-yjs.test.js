@@ -6,7 +6,6 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import { computeDiagnostics, LspSession } from '../src/services/lspProxy.js';
-import { scriptRunner } from '../src/services/scriptRunner.js';
 import { MSG_SYNC, YjsRelay } from '../src/ws/yjsRelay.js';
 
 test('LSP computeDiagnostics catches errors across JS, JSON, Python, and C++', () => {
@@ -80,39 +79,6 @@ test('LspSession handles JSON-RPC initialize, didOpen, completion, hover, and di
   });
   const hoverMsg = sent.find((m) => m.id === 3);
   assert.match(hoverMsg.result.contents.value, /console/i);
-});
-
-test('scriptRunner executes JS in sub-second VM with incremental streaming, blocks escapes, and enforces timeout', async () => {
-  const chunks = [];
-  const res = await scriptRunner.run({
-    language: 'javascript',
-    code: 'console.log("STEP_1");\nconsole.log("STEP_2");\nconsole.log(typeof process);',
-    onChunk: (c) => chunks.push(c),
-  });
-
-  assert.equal(res.exitCode, 0);
-  assert.equal(res.engine, 'vm-warm');
-  assert.ok(res.totalMs < 500, `Expected sub-second run, got ${res.totalMs}ms`);
-  assert.equal(chunks.length, 3);
-  assert.match(res.stdout, /STEP_1/);
-  assert.match(res.stdout, /STEP_2/);
-  assert.match(res.stdout, /undefined/); // process global is isolated
-
-  // Infinite loop timeout
-  const loopRes = await scriptRunner.run({
-    language: 'javascript',
-    code: 'while (true) {}',
-    timeoutMs: 200,
-  });
-  assert.equal(loopRes.timedOut, true);
-  assert.equal(loopRes.exitCode, 124);
-
-  // Command policy guard
-  const blocked = await scriptRunner.run({
-    language: 'javascript',
-    code: 'const x = "cat /etc/shadow";',
-  });
-  assert.equal(blocked.exitCode, 126);
 });
 
 test('YjsRelay synchronizes concurrent CRDT edits between two independent clients', () => {

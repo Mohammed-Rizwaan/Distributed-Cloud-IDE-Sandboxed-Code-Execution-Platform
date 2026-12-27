@@ -33,12 +33,4 @@ export const api = {
     request(`/workspaces/${workspaceId}/container/start`, { method: 'POST' }),
   stopContainer: (workspaceId) =>
     request(`/workspaces/${workspaceId}/container/stop`, { method: 'POST' }),
-  runCommand: (workspaceId, command) =>
-    request(`/workspaces/${workspaceId}/run`, {
-      method: 'POST',
-      body: JSON.stringify({ command }),
-    }),
-  executeScript: (payload) =>
-    request('/runner/execute', { method: 'POST', body: JSON.stringify(payload) }),
-  runSecurityAudit: () => request('/runner/security-audit'),
 };

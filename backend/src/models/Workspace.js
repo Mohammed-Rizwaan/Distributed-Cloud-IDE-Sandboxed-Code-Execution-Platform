@@ -14,8 +14,8 @@ const workspaceSchema = new mongoose.Schema(
     containerId: { type: String, default: null },
     containerMode: {
       type: String,
-      enum: ['docker', 'local-sandbox'],
-      default: 'local-sandbox',
+      enum: ['docker'],
+      default: 'docker',
     },
     lastAccessedAt: { type: Date, default: Date.now },
   },

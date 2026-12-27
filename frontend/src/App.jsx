@@ -8,20 +8,16 @@ import {
   Play,
   Plus,
   Save,
-  ShieldCheck,
   Square,
   Terminal,
   Users,
-  Zap,
 } from 'lucide-react';
 import { api } from './api/client.js';
 import { VirtualizedFileTree } from './components/VirtualizedFileTree.jsx';
 import { EditorTabs } from './components/EditorTabs.jsx';
 import { TerminalPane } from './components/TerminalPane.jsx';
-import { SecurityAuditModal } from './components/SecurityAuditModal.jsx';
-import { LspClient, getWsUrl } from './services/lspClient.js';
+import { LspClient } from './services/lspClient.js';
 import { YjsCollabClient } from './services/yjsClient.js';
-import { runOfflineFallback } from './services/wasmRunner.js';
 
 export default function App() {
   const [templates, setTemplates] = useState([]);
@@ -34,10 +30,9 @@ export default function App() {
 
   // Output / Terminal / Diagnostics bottom panel
   const [panelTab, setPanelTab] = useState('output');
-  const [execMode, setExecMode] = useState('stream'); // 'stream' | 'container' | 'wasm'
-  const [output, setOutput] = useState('Ready. Select a workspace and click Run.');
+  const [output, setOutput] = useState('Ready. Code execution and Terminal are available in Phase 2.');
   const [lastLatency, setLastLatency] = useState(null);
-  const [isRunning, setIsRunning] = useState(false);
+  const didInitRef = useRef(false);
 
   // LSP intelligence
   const [lspStatus, setLspStatus] = useState('disconnected');
@@ -58,13 +53,11 @@ export default function App() {
   const [newWsName, setNewWsName] = useState('');
   const [newWsTemplate, setNewWsTemplate] = useState('node-22');
 
-  // Security Audit modal
-  const [showAuditModal, setShowAuditModal] = useState(false);
-  const [auditReport, setAuditReport] = useState(null);
-  const [auditLoading, setAuditLoading] = useState(false);
-
-  // Initial load of templates & workspaces
+  // Initial load of templates & workspaces (guarded against React StrictMode double-mount)
   useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
+
     (async () => {
       try {
         const [tplData, wsData] = await Promise.all([
@@ -83,10 +76,10 @@ export default function App() {
           });
           setWorkspaces([created.workspace]);
           applyWorkspaceLoad(created.workspace, created.files);
+          await startWorkspaceContainer(created.workspace._id);
         }
       } catch (err) {
-        setOutput(`Backend offline (${err.message}). You can still use Offline WASM mode!`);
-        setExecMode('wasm');
+        setOutput(`Backend unavailable: ${err.message}`);
       }
     })();
   }, []);
@@ -105,9 +98,25 @@ export default function App() {
     }
   };
 
+  const startWorkspaceContainer = async (workspaceId) => {
+    try {
+      const started = await api.startContainer(workspaceId);
+      setActiveWorkspace(started.workspace);
+      setWorkspaces((prev) =>
+        prev.map((w) => (w._id === started.workspace._id ? started.workspace : w))
+      );
+      setOutput(
+        `[docker] Container running (${started.environment.containerId.slice(0, 12)}). Run & Terminal are available in Phase 2.`
+      );
+    } catch (err) {
+      setOutput(`[docker error] ${err.message}`);
+    }
+  };
+
   const selectWorkspace = async (workspaceId) => {
     const data = await api.getWorkspace(workspaceId);
     applyWorkspaceLoad(data.workspace, data.files);
+    await startWorkspaceContainer(workspaceId);
   };
 
   const handleCreateWorkspace = async (e) => {
@@ -121,6 +130,7 @@ export default function App() {
     applyWorkspaceLoad(created.workspace, created.files);
     setNewWsName('');
     setShowNewModal(false);
+    await startWorkspaceContainer(created.workspace._id);
   };
 
   const fileMap = useMemo(() => {
@@ -354,118 +364,11 @@ export default function App() {
     if (activeFilePath === nodePath) setActiveFilePath(null);
   };
 
-  // Run using selected execution engine: Fast Stream (/ws/exec), Container (/run), or Offline WASM
-  const handleRun = async () => {
-    setPanelTab('output');
-    setIsRunning(true);
-    setLastLatency(null);
-
-    try {
-      // 1. Offline WebAssembly / Web Worker fallback
-      if (execMode === 'wasm') {
-        setOutput('Executing locally in Offline WebAssembly / Worker...');
-        const res = await runOfflineFallback({
-          language: activeFile?.language || 'javascript',
-          code: activeEditorValue,
-        });
-        setLastLatency(`${res.totalMs}ms (${res.engine})`);
-        const text = [
-          `[${res.engine}] exit=${res.exitCode} | ${res.totalMs}ms`,
-          res.stdout || '',
-          res.stderr ? `[stderr]\n${res.stderr}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n');
-        setOutput(text);
-        return;
-      }
-
-      if (!activeWorkspace) return;
-      if (activeFile && dirtyContents.has(activeFile.path)) {
-        await handleSaveFile();
-      }
-
-      // 2. Sub-second WebSocket incremental streaming runner (/ws/exec)
-      if (execMode === 'stream' && activeFile) {
-        setOutput(`[stream] Running ${activeFile.path} (${activeFile.language})...\n`);
-        await new Promise((resolve) => {
-          const ws = new WebSocket(getWsUrl('/ws/exec'));
-          ws.onopen = () => {
-            ws.send(
-              JSON.stringify({
-                type: 'run',
-                requestId: Date.now(),
-                language: activeFile.language,
-                code: activeEditorValue,
-              })
-            );
-          };
-          ws.onmessage = (event) => {
-            const msg = JSON.parse(event.data);
-            if (msg.type === 'chunk') {
-              setOutput((prev) => prev + msg.data);
-            } else if (msg.type === 'done') {
-              const r = msg.result;
-              setLastLatency(`${r.totalMs}ms (compile ${r.compileMs}ms · exec ${r.execMs}ms)`);
-              setOutput(
-                (prev) =>
-                  `${prev}\n[${r.engine}] exit=${r.exitCode} | total=${r.totalMs}ms`
-              );
-              ws.close();
-              resolve();
-            } else if (msg.type === 'error') {
-              setOutput((prev) => `${prev}\n[error] ${msg.error}`);
-              ws.close();
-              resolve();
-            }
-          };
-          ws.onerror = () => {
-            setOutput((prev) => `${prev}\n[stream error] WebSocket failed; falling back to REST runner.`);
-            resolve();
-          };
-        });
-        return;
-      }
-
-      // 3. Full ephemeral sandbox container execution
-      setOutput('Provisioning sandbox container and executing...');
-      const { result } = await api.runCommand(activeWorkspace._id);
-      const updated = await api.getWorkspace(activeWorkspace._id);
-      setActiveWorkspace(updated.workspace);
-      setLastLatency(`${result.durationMs}ms (${result.mode})`);
-      const formatted = [
-        `$ ${updated.workspace.templateSlug} (${result.mode}) | exit=${result.exitCode} | ${result.durationMs}ms`,
-        result.stdout ? result.stdout.trimEnd() : '',
-        result.stderr ? `[stderr]\n${result.stderr.trimEnd()}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
-      setOutput(formatted);
-    } catch (err) {
-      setOutput(`Execution error: ${err.message}`);
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
   const handleStopContainer = async () => {
     if (!activeWorkspace) return;
     const { workspace } = await api.stopContainer(activeWorkspace._id);
     setActiveWorkspace(workspace);
-    setOutput((prev) => `${prev}\n[sandbox] Container stopped.`);
-  };
-
-  const handleOpenSecurityAudit = async () => {
-    setShowAuditModal(true);
-    setAuditLoading(true);
-    try {
-      const report = await api.runSecurityAudit();
-      setAuditReport(report);
-    } catch (err) {
-      setAuditReport({ status: 'FAIL', passed: 0, total: 1, score: 0, checks: [{ id: 'ERR', category: 'API', title: 'Audit request failed', status: 'FAIL', detail: err.message }] });
-    } finally {
-      setAuditLoading(false);
-    }
+    setOutput((prev) => `${prev}\n[docker] Container stopped.`);
   };
 
   const dirtySet = useMemo(() => new Set(dirtyContents.keys()), [dirtyContents]);
@@ -525,21 +428,6 @@ export default function App() {
             )}
           </button>
 
-          <button className="btn" onClick={handleOpenSecurityAudit} title="Run security audit">
-            <ShieldCheck size={14} /> Audit
-          </button>
-
-          <select
-            className="select-input"
-            value={execMode}
-            onChange={(e) => setExecMode(e.target.value)}
-            title="Execution engine"
-          >
-            <option value="stream">Fast Runner (WS Stream)</option>
-            <option value="container">Sandbox Container</option>
-            <option value="wasm">Offline WASM / Worker</option>
-          </select>
-
           <button
             className="btn"
             onClick={handleSaveFile}
@@ -550,11 +438,11 @@ export default function App() {
 
           <button
             className="btn btn-success"
-            onClick={handleRun}
-            disabled={isRunning || (!activeWorkspace && execMode !== 'wasm')}
+            disabled
+            title="Code execution is available in Phase 2"
           >
-            {execMode === 'wasm' ? <Zap size={14} /> : <Play size={14} />}
-            {isRunning ? 'Running...' : 'Run'}
+            <Play size={14} />
+            Run (Phase 2)
           </button>
 
           {activeWorkspace?.status === 'running' && (
@@ -637,7 +525,7 @@ export default function App() {
                   className={`output-tab ${panelTab === 'output' ? 'active' : ''}`}
                   onClick={() => setPanelTab('output')}
                 >
-                  <Zap size={13} /> Output
+                  <Play size={13} /> Output
                 </button>
                 <button
                   className={`output-tab ${panelTab === 'terminal' ? 'active' : ''}`}
@@ -671,7 +559,6 @@ export default function App() {
             {panelTab === 'output' && <pre className="output-body">{output}</pre>}
 
             <TerminalPane
-              workspaceId={activeWorkspace?._id}
               visible={panelTab === 'terminal'}
             />
 
@@ -733,14 +620,6 @@ export default function App() {
             </div>
           </form>
         </div>
-      )}
-
-      {showAuditModal && (
-        <SecurityAuditModal
-          report={auditReport}
-          loading={auditLoading}
-          onClose={() => setShowAuditModal(false)}
-        />
       )}
     </div>
   );

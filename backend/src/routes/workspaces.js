@@ -8,7 +8,6 @@ import {
   listExecutionSessions,
   listWorkspaceFiles,
   listWorkspaces,
-  recordExecutionSession,
   updateWorkspace,
   upsertWorkspaceFile,
 } from '../services/workspaceStore.js';
@@ -95,7 +94,7 @@ workspacesRouter.put('/:id/files', async (req, res, next) => {
       language,
     });
 
-    // Sync to active container if running
+    // Sync to active container bind mount if running
     if (containerManager.getEnvironment(req.params.id)) {
       await containerManager.syncFiles(req.params.id, [node]);
     }
@@ -134,15 +133,19 @@ workspacesRouter.post('/:id/container/start', async (req, res, next) => {
     }
     const template = await getTemplateBySlug(workspace.templateSlug);
     const files = await listWorkspaceFiles(req.params.id);
-    const envRecord = await containerManager.spawnEnvironment(req.params.id, template, files);
+    await containerManager.spawnEnvironment(req.params.id, template, files);
+    const safeEnv = containerManager.getEnvironment(req.params.id);
     const updated = await updateWorkspace(req.params.id, {
       status: 'running',
-      containerId: envRecord.containerId,
-      containerMode: envRecord.mode,
+      containerId: safeEnv.containerId,
+      containerMode: 'docker',
       lastAccessedAt: new Date().toISOString(),
     });
-    res.json({ workspace: updated, environment: envRecord });
+    res.json({ workspace: updated, environment: safeEnv });
   } catch (err) {
+    if (/Docker Engine is unavailable|Sandbox image/i.test(err.message || '')) {
+      return res.status(503).json({ error: err.message });
+    }
     next(err);
   }
 });
@@ -164,46 +167,10 @@ workspacesRouter.post('/:id/container/stop', async (req, res, next) => {
   }
 });
 
-workspacesRouter.post('/:id/run', async (req, res, next) => {
-  try {
-    const workspace = await getWorkspace(req.params.id);
-    if (!workspace) {
-      return res.status(404).json({ error: 'Workspace not found' });
-    }
-    const template = await getTemplateBySlug(workspace.templateSlug);
-    const files = await listWorkspaceFiles(req.params.id);
-    const envRecord = await containerManager.spawnEnvironment(req.params.id, template, files);
-    await updateWorkspace(req.params.id, {
-      status: 'running',
-      containerId: envRecord.containerId,
-      containerMode: envRecord.mode,
-      lastAccessedAt: new Date().toISOString(),
-    });
-
-    const command = (req.body?.command && String(req.body.command).trim()) || template.defaultCommand;
-    const startedAt = new Date().toISOString();
-    const result = await containerManager.execCommand(req.params.id, command, {
-      timeoutMs: req.body?.timeoutMs,
-    });
-
-    const session = await recordExecutionSession({
-      workspaceId: req.params.id,
-      containerId: envRecord.containerId,
-      mode: result.mode,
-      status: result.timedOut ? 'timeout' : result.exitCode === 0 ? 'completed' : 'failed',
-      command,
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      durationMs: result.durationMs,
-      startedAt,
-      endedAt: new Date().toISOString(),
-    });
-
-    res.json({ result, session });
-  } catch (err) {
-    next(err);
-  }
+workspacesRouter.post('/:id/run', (_req, res) => {
+  res.status(503).json({
+    error: 'Code execution is available in Phase 2.',
+  });
 });
 
 workspacesRouter.get('/:id/sessions', async (req, res, next) => {

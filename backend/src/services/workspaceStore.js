@@ -1,17 +1,9 @@
-import crypto from 'node:crypto';
 import path from 'node:path';
-import { isMemoryMode } from '../config/db.js';
 import { EnvironmentTemplate } from '../models/EnvironmentTemplate.js';
 import { Workspace } from '../models/Workspace.js';
 import { FileNode } from '../models/FileNode.js';
 import { ExecutionSession } from '../models/ExecutionSession.js';
 import { DEFAULT_TEMPLATES } from './templates.js';
-
-// In-memory fallback stores
-const memTemplates = new Map();
-const memWorkspaces = new Map();
-const memFiles = new Map(); // key: `${workspaceId}:${path}`
-const memSessions = new Map();
 
 /**
  * Normalizes a workspace file path to POSIX format starting with '/'.
@@ -68,20 +60,11 @@ export function inferLanguage(filePath) {
 }
 
 /**
- * Seeds default environment templates into MongoDB or the in-memory store.
+ * Seeds default environment templates into MongoDB idempotently.
  *
  * @returns {Promise<void>}
  */
 export async function seedTemplates() {
-  if (isMemoryMode()) {
-    for (const tpl of DEFAULT_TEMPLATES) {
-      if (!memTemplates.has(tpl.slug)) {
-        memTemplates.set(tpl.slug, { ...tpl, _id: tpl.slug });
-      }
-    }
-    return;
-  }
-
   for (const tpl of DEFAULT_TEMPLATES) {
     await EnvironmentTemplate.updateOne(
       { slug: tpl.slug },
@@ -97,9 +80,6 @@ export async function seedTemplates() {
  * @returns {Promise<Array>}
  */
 export async function listTemplates() {
-  if (isMemoryMode()) {
-    return Array.from(memTemplates.values());
-  }
   return EnvironmentTemplate.find().lean();
 }
 
@@ -110,9 +90,6 @@ export async function listTemplates() {
  * @returns {Promise<object|null>}
  */
 export async function getTemplateBySlug(slug) {
-  if (isMemoryMode()) {
-    return memTemplates.get(slug) || null;
-  }
   return EnvironmentTemplate.findOne({ slug }).lean();
 }
 
@@ -125,7 +102,7 @@ export async function getTemplateBySlug(slug) {
  */
 async function ensureParentDirectories(workspaceId, filePath) {
   const parts = filePath.split('/').filter(Boolean);
-  parts.pop(); // remove filename
+  parts.pop();
   let current = '';
   for (const part of parts) {
     const parentPath = current || '/';
@@ -143,25 +120,6 @@ async function ensureParentDirectories(workspaceId, filePath) {
 
 async function upsertFileNodeInternal(workspaceId, node) {
   const sizeBytes = node.type === 'file' ? Buffer.byteLength(node.content || '', 'utf8') : 0;
-  if (isMemoryMode()) {
-    const key = `${workspaceId}:${node.path}`;
-    const existing = memFiles.get(key);
-    const record = {
-      _id: existing?._id || crypto.randomUUID(),
-      workspaceId,
-      path: node.path,
-      name: node.name,
-      parentPath: node.parentPath,
-      type: node.type,
-      language: node.language || 'plaintext',
-      content: node.content ?? '',
-      sizeBytes,
-      updatedAt: new Date().toISOString(),
-    };
-    memFiles.set(key, record);
-    return record;
-  }
-
   return FileNode.findOneAndUpdate(
     { workspaceId, path: node.path },
     {
@@ -195,34 +153,16 @@ export async function createWorkspace({
     throw new Error(`Unknown template: ${templateSlug}`);
   }
 
-  let workspace;
-  if (isMemoryMode()) {
-    const id = crypto.randomUUID();
-    workspace = {
-      _id: id,
-      name: name.trim(),
-      description,
-      ownerId,
-      templateSlug,
-      status: 'idle',
-      containerId: null,
-      containerMode: 'local-sandbox',
-      lastAccessedAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    memWorkspaces.set(id, workspace);
-  } else {
-    const doc = await Workspace.create({
-      name: name.trim(),
-      description,
-      ownerId,
-      templateSlug,
-    });
-    workspace = doc.toObject();
-  }
-
+  const doc = await Workspace.create({
+    name: name.trim(),
+    description,
+    ownerId,
+    templateSlug,
+    containerMode: 'docker',
+  });
+  const workspace = doc.toObject();
   const workspaceId = String(workspace._id);
+
   for (const starter of template.starterFiles) {
     const norm = normalizeWorkspacePath(starter.path);
     await ensureParentDirectories(workspaceId, norm);
@@ -247,10 +187,6 @@ export async function createWorkspace({
  * @returns {Promise<Array>}
  */
 export async function listWorkspaces(ownerId) {
-  if (isMemoryMode()) {
-    const all = Array.from(memWorkspaces.values());
-    return ownerId ? all.filter((w) => w.ownerId === ownerId) : all;
-  }
   const query = ownerId ? { ownerId } : {};
   return Workspace.find(query).sort({ updatedAt: -1 }).lean();
 }
@@ -262,9 +198,6 @@ export async function listWorkspaces(ownerId) {
  * @returns {Promise<object|null>}
  */
 export async function getWorkspace(workspaceId) {
-  if (isMemoryMode()) {
-    return memWorkspaces.get(workspaceId) || null;
-  }
   return Workspace.findById(workspaceId).lean();
 }
 
@@ -276,13 +209,6 @@ export async function getWorkspace(workspaceId) {
  * @returns {Promise<object|null>}
  */
 export async function updateWorkspace(workspaceId, patch) {
-  if (isMemoryMode()) {
-    const existing = memWorkspaces.get(workspaceId);
-    if (!existing) return null;
-    const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
-    memWorkspaces.set(workspaceId, updated);
-    return updated;
-  }
   return Workspace.findByIdAndUpdate(workspaceId, { $set: patch }, { new: true }).lean();
 }
 
@@ -293,15 +219,6 @@ export async function updateWorkspace(workspaceId, patch) {
  * @returns {Promise<boolean>}
  */
 export async function deleteWorkspace(workspaceId) {
-  if (isMemoryMode()) {
-    const existed = memWorkspaces.delete(workspaceId);
-    for (const key of memFiles.keys()) {
-      if (key.startsWith(`${workspaceId}:`)) {
-        memFiles.delete(key);
-      }
-    }
-    return existed;
-  }
   const res = await Workspace.deleteOne({ _id: workspaceId });
   await FileNode.deleteMany({ workspaceId });
   return res.deletedCount > 0;
@@ -314,18 +231,7 @@ export async function deleteWorkspace(workspaceId) {
  * @returns {Promise<Array>}
  */
 export async function listWorkspaceFiles(workspaceId) {
-  let nodes;
-  if (isMemoryMode()) {
-    nodes = [];
-    for (const [key, val] of memFiles.entries()) {
-      if (key.startsWith(`${workspaceId}:`)) {
-        nodes.push(val);
-      }
-    }
-  } else {
-    nodes = await FileNode.find({ workspaceId }).lean();
-  }
-
+  const nodes = await FileNode.find({ workspaceId }).lean();
   return nodes.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
     return a.path.localeCompare(b.path);
@@ -365,18 +271,6 @@ export async function upsertWorkspaceFile(workspaceId, { path: rawPath, type = '
 export async function deleteWorkspaceFile(workspaceId, rawPath) {
   const norm = normalizeWorkspacePath(rawPath);
   const prefix = `${norm}/`;
-
-  if (isMemoryMode()) {
-    let count = 0;
-    for (const [key, val] of memFiles.entries()) {
-      if (key.startsWith(`${workspaceId}:`) && (val.path === norm || val.path.startsWith(prefix))) {
-        memFiles.delete(key);
-        count++;
-      }
-    }
-    return count;
-  }
-
   const res = await FileNode.deleteMany({
     workspaceId,
     $or: [{ path: norm }, { path: { $regex: `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` } }],
@@ -391,12 +285,6 @@ export async function deleteWorkspaceFile(workspaceId, rawPath) {
  * @returns {Promise<object>}
  */
 export async function recordExecutionSession(session) {
-  if (isMemoryMode()) {
-    const id = crypto.randomUUID();
-    const record = { _id: id, ...session };
-    memSessions.set(id, record);
-    return record;
-  }
   const doc = await ExecutionSession.create(session);
   return doc.toObject();
 }
@@ -408,11 +296,5 @@ export async function recordExecutionSession(session) {
  * @returns {Promise<Array>}
  */
 export async function listExecutionSessions(workspaceId) {
-  if (isMemoryMode()) {
-    return Array.from(memSessions.values())
-      .filter((s) => s.workspaceId === workspaceId)
-      .slice(-20)
-      .reverse();
-  }
   return ExecutionSession.find({ workspaceId }).sort({ startedAt: -1 }).limit(20).lean();
 }

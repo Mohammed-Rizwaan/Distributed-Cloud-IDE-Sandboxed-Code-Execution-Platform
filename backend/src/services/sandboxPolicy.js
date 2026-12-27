@@ -102,7 +102,6 @@ export function buildHardenedHostConfig(workspaceDir, resourceLimits = {}) {
     Binds: [`${workspaceDir}:/workspace:rw`],
     Memory: memoryBytes,
     MemorySwap: memoryBytes, // Disable swap so OOM hits hard limit cleanly
-    NanoCpus: Math.floor((cpuQuota / cpuPeriod) * 1e9),
     CpuPeriod: cpuPeriod,
     CpuQuota: cpuQuota,
     CpuShares: 512,

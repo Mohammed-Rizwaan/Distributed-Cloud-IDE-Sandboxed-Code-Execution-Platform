@@ -7,18 +7,38 @@ on:
     branches: [main]
 
 jobs:
-  backend-tests-and-audit:
+  backend-tests:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+    services:
+      mongo:
+        image: mongo:8
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      HOST: 127.0.0.1
+      MONGODB_URI: mongodb://127.0.0.1:27017/cloud-ide-test
+      DOCKER_HOST: unix:///var/run/docker.sock
+      SANDBOX_IMAGE: cloudide-sandbox:latest
+      CONTAINER_LABEL_SCOPE: test
+      CORS_ORIGIN: http://localhost:5173
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci
-      - run: npm test
+      - name: Build sandbox image
+        run: docker build -t cloudide-sandbox:latest -f sandbox/Dockerfile.sandbox sandbox
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Run backend tests against real MongoDB and Docker
+        working-directory: backend
+        run: npm test
 
   frontend-build:
     runs-on: ubuntu-latest
