@@ -1,18 +1,27 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import {
+  AlertTriangle,
+  Cpu,
   FilePlus2,
   FolderPlus,
   Play,
   Plus,
   Save,
+  ShieldCheck,
   Square,
   Terminal,
-  Cpu,
+  Users,
+  Zap,
 } from 'lucide-react';
 import { api } from './api/client.js';
 import { VirtualizedFileTree } from './components/VirtualizedFileTree.jsx';
 import { EditorTabs } from './components/EditorTabs.jsx';
+import { TerminalPane } from './components/TerminalPane.jsx';
+import { SecurityAuditModal } from './components/SecurityAuditModal.jsx';
+import { LspClient, getWsUrl } from './services/lspClient.js';
+import { YjsCollabClient } from './services/yjsClient.js';
+import { runOfflineFallback } from './services/wasmRunner.js';
 
 export default function App() {
   const [templates, setTemplates] = useState([]);
@@ -22,11 +31,37 @@ export default function App() {
   const [openTabPaths, setOpenTabPaths] = useState([]);
   const [activeFilePath, setActiveFilePath] = useState(null);
   const [dirtyContents, setDirtyContents] = useState(new Map());
-  const [output, setOutput] = useState('Ready. Select or create a workspace to begin.');
+
+  // Output / Terminal / Diagnostics bottom panel
+  const [panelTab, setPanelTab] = useState('output');
+  const [execMode, setExecMode] = useState('stream'); // 'stream' | 'container' | 'wasm'
+  const [output, setOutput] = useState('Ready. Select a workspace and click Run.');
+  const [lastLatency, setLastLatency] = useState(null);
   const [isRunning, setIsRunning] = useState(false);
+
+  // LSP intelligence
+  const [lspStatus, setLspStatus] = useState('disconnected');
+  const [diagnostics, setDiagnostics] = useState([]);
+  const monacoRef = useRef(null);
+  const editorRef = useRef(null);
+  const lspRef = useRef(null);
+  const providersRef = useRef([]);
+
+  // Yjs CRDT pair programming
+  const [collabEnabled, setCollabEnabled] = useState(false);
+  const [collabStatus, setCollabStatus] = useState('disconnected');
+  const [peers, setPeers] = useState([]);
+  const yjsRef = useRef(null);
+
+  // Workspace creation modal
   const [showNewModal, setShowNewModal] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [newWsTemplate, setNewWsTemplate] = useState('node-22');
+
+  // Security Audit modal
+  const [showAuditModal, setShowAuditModal] = useState(false);
+  const [auditReport, setAuditReport] = useState(null);
+  const [auditLoading, setAuditLoading] = useState(false);
 
   // Initial load of templates & workspaces
   useEffect(() => {
@@ -42,7 +77,6 @@ export default function App() {
         if (wsData.workspaces?.length > 0) {
           await selectWorkspace(wsData.workspaces[0]._id);
         } else {
-          // Auto-provision a starter workspace on first visit
           const created = await api.createWorkspace({
             name: 'starter-node-sandbox',
             templateSlug: 'node-22',
@@ -51,7 +85,8 @@ export default function App() {
           applyWorkspaceLoad(created.workspace, created.files);
         }
       } catch (err) {
-        setOutput(`Initialization error: ${err.message}`);
+        setOutput(`Backend offline (${err.message}). You can still use Offline WASM mode!`);
+        setExecMode('wasm');
       }
     })();
   }, []);
@@ -106,6 +141,140 @@ export default function App() {
       : activeFile.content
     : '';
 
+  // Connect LSP proxy whenever active file language changes
+  useEffect(() => {
+    if (!activeFile) return;
+    const uri = `file://${activeFile.path}`;
+
+    const client = new LspClient({
+      language: activeFile.language,
+      onStatus: setLspStatus,
+      onDiagnostics: (_diagUri, diags) => {
+        setDiagnostics(diags);
+        const monaco = monacoRef.current;
+        const model = editorRef.current?.getModel();
+        if (monaco && model) {
+          monaco.editor.setModelMarkers(
+            model,
+            'cloudide-lsp',
+            diags.map((d) => ({
+              startLineNumber: d.range.start.line + 1,
+              startColumn: d.range.start.character + 1,
+              endLineNumber: d.range.end.line + 1,
+              endColumn: Math.max(d.range.end.character + 1, d.range.start.character + 2),
+              message: d.message,
+              source: d.source,
+              severity:
+                d.severity === 1
+                  ? monaco.MarkerSeverity.Error
+                  : d.severity === 2
+                  ? monaco.MarkerSeverity.Warning
+                  : monaco.MarkerSeverity.Info,
+            }))
+          );
+        }
+      },
+    });
+    client.connect();
+    lspRef.current = client;
+
+    // Send initial document once socket opens
+    const openTimer = setTimeout(() => {
+      client.didOpen(uri, activeFile.language, activeEditorValue);
+    }, 150);
+
+    return () => {
+      clearTimeout(openTimer);
+      client.disconnect();
+      lspRef.current = null;
+    };
+  }, [activeFile?.path, activeFile?.language]);
+
+  // Connect / disconnect Yjs CRDT collaboration room
+  useEffect(() => {
+    if (!collabEnabled || !activeWorkspace || !activeFile) {
+      yjsRef.current?.destroy();
+      yjsRef.current = null;
+      setPeers([]);
+      setCollabStatus('disconnected');
+      return;
+    }
+
+    const room = `${activeWorkspace._id}:${activeFile.path}`;
+    const yjsClient = new YjsCollabClient({
+      room,
+      initialContent: activeEditorValue,
+      onStatus: setCollabStatus,
+      onPeersChange: setPeers,
+      onRemoteChange: (syncedText) => {
+        setDirtyContents((prev) => {
+          const next = new Map(prev);
+          next.set(activeFile.path, syncedText);
+          return next;
+        });
+        lspRef.current?.didChange(`file://${activeFile.path}`, syncedText);
+      },
+    });
+    yjsClient.connect();
+    yjsRef.current = yjsClient;
+
+    return () => {
+      yjsClient.destroy();
+      yjsRef.current = null;
+    };
+  }, [collabEnabled, activeWorkspace?._id, activeFile?.path]);
+
+  // Register Monaco completion & hover providers linked to LSP proxy
+  const handleEditorMount = (editor, monaco) => {
+    editorRef.current = editor;
+    monacoRef.current = monaco;
+
+    for (const d of providersRef.current) d.dispose();
+    providersRef.current = [];
+
+    const langs = ['javascript', 'typescript', 'python', 'cpp', 'json', 'shell'];
+    for (const lang of langs) {
+      providersRef.current.push(
+        monaco.languages.registerCompletionItemProvider(lang, {
+          triggerCharacters: ['.', ':', '<', '"'],
+          provideCompletionItems: async (model, position) => {
+            if (!lspRef.current?.connected) return { suggestions: [] };
+            const items = await lspRef.current.complete(
+              model.uri.toString(),
+              position.lineNumber - 1,
+              position.column - 1
+            );
+            return {
+              suggestions: items.map((item) => ({
+                label: item.label,
+                kind: item.kind || monaco.languages.CompletionItemKind.Keyword,
+                detail: item.detail,
+                insertText: item.insertText || item.label,
+              })),
+            };
+          },
+        })
+      );
+
+      providersRef.current.push(
+        monaco.languages.registerHoverProvider(lang, {
+          provideHover: async (model, position) => {
+            if (!lspRef.current?.connected) return null;
+            const res = await lspRef.current.hover(
+              model.uri.toString(),
+              position.lineNumber - 1,
+              position.column - 1
+            );
+            if (!res?.contents) return null;
+            return {
+              contents: [{ value: res.contents.value }],
+            };
+          },
+        })
+      );
+    }
+  };
+
   const handleSelectFile = (node) => {
     if (node.type !== 'file') return;
     if (!openTabPaths.includes(node.path)) {
@@ -126,11 +295,16 @@ export default function App() {
 
   const handleEditorChange = (val) => {
     if (!activeFile) return;
+    const text = val ?? '';
     setDirtyContents((prev) => {
       const next = new Map(prev);
-      next.set(activeFile.path, val ?? '');
+      next.set(activeFile.path, text);
       return next;
     });
+    lspRef.current?.didChange(`file://${activeFile.path}`, text);
+    if (collabEnabled && yjsRef.current) {
+      yjsRef.current.applyLocalChange(text);
+    }
   };
 
   const handleSaveFile = async () => {
@@ -157,7 +331,9 @@ export default function App() {
   const handleCreateNode = async (type) => {
     if (!activeWorkspace) return;
     const raw = window.prompt(
-      type === 'directory' ? 'New folder path (e.g. /src/utils):' : 'New file path (e.g. /src/app.js):'
+      type === 'directory'
+        ? 'New folder path (e.g. /src/utils):'
+        : 'New file path (e.g. /src/app.js):'
     );
     if (!raw) return;
     await api.upsertFile(activeWorkspace._id, { path: raw, type, content: '' });
@@ -178,18 +354,85 @@ export default function App() {
     if (activeFilePath === nodePath) setActiveFilePath(null);
   };
 
-  const handleRunWorkspace = async () => {
-    if (!activeWorkspace) return;
+  // Run using selected execution engine: Fast Stream (/ws/exec), Container (/run), or Offline WASM
+  const handleRun = async () => {
+    setPanelTab('output');
     setIsRunning(true);
-    setOutput('Provisioning sandbox and executing...');
+    setLastLatency(null);
+
     try {
-      // Save any dirty active file first
+      // 1. Offline WebAssembly / Web Worker fallback
+      if (execMode === 'wasm') {
+        setOutput('Executing locally in Offline WebAssembly / Worker...');
+        const res = await runOfflineFallback({
+          language: activeFile?.language || 'javascript',
+          code: activeEditorValue,
+        });
+        setLastLatency(`${res.totalMs}ms (${res.engine})`);
+        const text = [
+          `[${res.engine}] exit=${res.exitCode} | ${res.totalMs}ms`,
+          res.stdout || '',
+          res.stderr ? `[stderr]\n${res.stderr}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        setOutput(text);
+        return;
+      }
+
+      if (!activeWorkspace) return;
       if (activeFile && dirtyContents.has(activeFile.path)) {
         await handleSaveFile();
       }
+
+      // 2. Sub-second WebSocket incremental streaming runner (/ws/exec)
+      if (execMode === 'stream' && activeFile) {
+        setOutput(`[stream] Running ${activeFile.path} (${activeFile.language})...\n`);
+        await new Promise((resolve) => {
+          const ws = new WebSocket(getWsUrl('/ws/exec'));
+          ws.onopen = () => {
+            ws.send(
+              JSON.stringify({
+                type: 'run',
+                requestId: Date.now(),
+                language: activeFile.language,
+                code: activeEditorValue,
+              })
+            );
+          };
+          ws.onmessage = (event) => {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'chunk') {
+              setOutput((prev) => prev + msg.data);
+            } else if (msg.type === 'done') {
+              const r = msg.result;
+              setLastLatency(`${r.totalMs}ms (compile ${r.compileMs}ms · exec ${r.execMs}ms)`);
+              setOutput(
+                (prev) =>
+                  `${prev}\n[${r.engine}] exit=${r.exitCode} | total=${r.totalMs}ms`
+              );
+              ws.close();
+              resolve();
+            } else if (msg.type === 'error') {
+              setOutput((prev) => `${prev}\n[error] ${msg.error}`);
+              ws.close();
+              resolve();
+            }
+          };
+          ws.onerror = () => {
+            setOutput((prev) => `${prev}\n[stream error] WebSocket failed; falling back to REST runner.`);
+            resolve();
+          };
+        });
+        return;
+      }
+
+      // 3. Full ephemeral sandbox container execution
+      setOutput('Provisioning sandbox container and executing...');
       const { result } = await api.runCommand(activeWorkspace._id);
       const updated = await api.getWorkspace(activeWorkspace._id);
       setActiveWorkspace(updated.workspace);
+      setLastLatency(`${result.durationMs}ms (${result.mode})`);
       const formatted = [
         `$ ${updated.workspace.templateSlug} (${result.mode}) | exit=${result.exitCode} | ${result.durationMs}ms`,
         result.stdout ? result.stdout.trimEnd() : '',
@@ -212,6 +455,19 @@ export default function App() {
     setOutput((prev) => `${prev}\n[sandbox] Container stopped.`);
   };
 
+  const handleOpenSecurityAudit = async () => {
+    setShowAuditModal(true);
+    setAuditLoading(true);
+    try {
+      const report = await api.runSecurityAudit();
+      setAuditReport(report);
+    } catch (err) {
+      setAuditReport({ status: 'FAIL', passed: 0, total: 1, score: 0, checks: [{ id: 'ERR', category: 'API', title: 'Audit request failed', status: 'FAIL', detail: err.message }] });
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
   const dirtySet = useMemo(() => new Set(dirtyContents.keys()), [dirtyContents]);
 
   return (
@@ -225,6 +481,9 @@ export default function App() {
               {activeWorkspace.status} ({activeWorkspace.containerMode})
             </span>
           )}
+          <span className={`badge ${lspStatus === 'connected' ? 'running' : ''}`}>
+            LSP: {lspStatus}
+          </span>
         </div>
 
         <div className="topbar-controls">
@@ -232,6 +491,7 @@ export default function App() {
             className="select-input"
             value={activeWorkspace?._id || ''}
             onChange={(e) => selectWorkspace(e.target.value)}
+            title="Active workspace"
           >
             {workspaces.map((ws) => (
               <option key={ws._id} value={ws._id}>
@@ -241,8 +501,44 @@ export default function App() {
           </select>
 
           <button className="btn" onClick={() => setShowNewModal(true)}>
-            <Plus size={14} /> New Workspace
+            <Plus size={14} /> New
           </button>
+
+          <button
+            className={`btn ${collabEnabled ? 'btn-collab-active' : ''}`}
+            onClick={() => setCollabEnabled((v) => !v)}
+            title="Toggle real-time Yjs CRDT pair programming"
+          >
+            <Users size={14} />
+            {collabEnabled ? `Live (${peers.length || 1})` : 'Pair'}
+            {collabEnabled && peers.length > 0 && (
+              <span className="peer-pills">
+                {peers.slice(0, 4).map((p) => (
+                  <span
+                    key={p.clientId}
+                    className="peer-dot"
+                    style={{ background: p.color }}
+                    title={p.name}
+                  />
+                ))}
+              </span>
+            )}
+          </button>
+
+          <button className="btn" onClick={handleOpenSecurityAudit} title="Run security audit">
+            <ShieldCheck size={14} /> Audit
+          </button>
+
+          <select
+            className="select-input"
+            value={execMode}
+            onChange={(e) => setExecMode(e.target.value)}
+            title="Execution engine"
+          >
+            <option value="stream">Fast Runner (WS Stream)</option>
+            <option value="container">Sandbox Container</option>
+            <option value="wasm">Offline WASM / Worker</option>
+          </select>
 
           <button
             className="btn"
@@ -254,10 +550,11 @@ export default function App() {
 
           <button
             className="btn btn-success"
-            onClick={handleRunWorkspace}
-            disabled={!activeWorkspace || isRunning}
+            onClick={handleRun}
+            disabled={isRunning || (!activeWorkspace && execMode !== 'wasm')}
           >
-            <Play size={14} /> {isRunning ? 'Running...' : 'Run'}
+            {execMode === 'wasm' ? <Zap size={14} /> : <Play size={14} />}
+            {isRunning ? 'Running...' : 'Run'}
           </button>
 
           {activeWorkspace?.status === 'running' && (
@@ -316,6 +613,7 @@ export default function App() {
                 language={activeFile.language}
                 value={activeEditorValue}
                 onChange={handleEditorChange}
+                onMount={handleEditorMount}
                 options={{
                   minimap: { enabled: false },
                   fontSize: 14,
@@ -334,14 +632,67 @@ export default function App() {
 
           <div className="output-panel">
             <div className="output-header">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Terminal size={14} /> Execution Output
-              </span>
-              <button className="icon-btn" onClick={() => setOutput('')}>
-                Clear
-              </button>
+              <div className="output-tabs">
+                <button
+                  className={`output-tab ${panelTab === 'output' ? 'active' : ''}`}
+                  onClick={() => setPanelTab('output')}
+                >
+                  <Zap size={13} /> Output
+                </button>
+                <button
+                  className={`output-tab ${panelTab === 'terminal' ? 'active' : ''}`}
+                  onClick={() => setPanelTab('terminal')}
+                >
+                  <Terminal size={13} /> Terminal (xterm.js)
+                </button>
+                <button
+                  className={`output-tab ${panelTab === 'diagnostics' ? 'active' : ''}`}
+                  onClick={() => setPanelTab('diagnostics')}
+                >
+                  <AlertTriangle size={13} /> Problems ({diagnostics.length})
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {collabEnabled && (
+                  <span className={`badge ${collabStatus === 'connected' ? 'running' : ''}`}>
+                    CRDT: {collabStatus}
+                  </span>
+                )}
+                {lastLatency && <span className="badge">{lastLatency}</span>}
+                {panelTab === 'output' && (
+                  <button className="icon-btn" onClick={() => setOutput('')}>
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
-            <pre className="output-body">{output}</pre>
+
+            {panelTab === 'output' && <pre className="output-body">{output}</pre>}
+
+            <TerminalPane
+              workspaceId={activeWorkspace?._id}
+              visible={panelTab === 'terminal'}
+            />
+
+            {panelTab === 'diagnostics' && (
+              <div className="diag-list">
+                {diagnostics.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    No LSP diagnostics reported for {activeFile?.path || 'active file'}.
+                  </div>
+                ) : (
+                  diagnostics.map((d, i) => (
+                    <div key={i} className="diag-item">
+                      <span>{d.message}</span>
+                      <span style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                        Ln {d.range.start.line + 1}:{d.range.start.character + 1} · {d.source}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </section>
       </main>
@@ -382,6 +733,14 @@ export default function App() {
             </div>
           </form>
         </div>
+      )}
+
+      {showAuditModal && (
+        <SecurityAuditModal
+          report={auditReport}
+          loading={auditLoading}
+          onClose={() => setShowAuditModal(false)}
+        />
       )}
     </div>
   );

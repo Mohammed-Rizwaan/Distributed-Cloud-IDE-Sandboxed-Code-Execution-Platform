@@ -1,0 +1,91 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"]
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": ["SCMP_ARCH_ARM"]
+    }
+  ],
+  "comment": "Hardened seccomp-bpf profile for ephemeral Cloud IDE sandbox containers. Blocks kernel module loading, ptrace, mounts, namespace manipulation, BPF, and reboot syscalls.",
+  "syscalls": [
+    {
+      "names": [
+        "read", "write", "open", "openat", "close", "stat", "fstat", "lstat",
+        "newfstatat", "poll", "ppoll", "lseek", "mmap", "mprotect", "munmap",
+        "brk", "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "rt_sigsuspend",
+        "ioctl", "pread64", "pwrite64", "readv", "writev", "access", "faccessat",
+        "faccessat2", "pipe", "pipe2", "select", "pselect6", "sched_yield",
+        "mremap", "msync", "mincore", "madvise", "dup", "dup2", "dup3",
+        "pause", "nanosleep", "clock_nanosleep", "getitimer", "alarm", "setitimer",
+        "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getgroups",
+        "gettid", "getpgrp", "getpgid", "setpgid", "setsid", "getsid",
+        "sendfile", "socket", "connect", "accept", "accept4", "sendto", "recvfrom",
+        "sendmsg", "recvmsg", "shutdown", "bind", "listen", "getsockname",
+        "getpeername", "socketpair", "setsockopt", "getsockopt",
+        "clone", "fork", "vfork", "execve", "execveat", "exit", "exit_group",
+        "wait4", "waitid", "kill", "tgkill", "tkill", "uname", "fcntl", "flock",
+        "fsync", "fdatasync", "truncate", "ftruncate", "getdents", "getdents64",
+        "getcwd", "chdir", "fchdir", "rename", "renameat", "renameat2",
+        "mkdir", "mkdirat", "rmdir", "creat", "link", "linkat", "unlink", "unlinkat",
+        "symlink", "symlinkat", "readlink", "readlinkat", "chmod", "fchmod",
+        "fchmodat", "umask", "gettimeofday", "getrlimit", "prlimit64", "getrusage",
+        "sysinfo", "times", "sigaltstack", "utime", "utimes", "utimensat",
+        "futex", "set_tid_address", "set_robust_list", "get_robust_list",
+        "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait",
+        "eventfd", "eventfd2", "signalfd", "signalfd4", "timerfd_create",
+        "timerfd_settime", "timerfd_gettime", "clock_gettime", "clock_getres",
+        "getrandom", "memfd_create", "arch_prctl", "statfs", "fstatfs", "statx",
+        "copy_file_range", "splice", "tee", "io_uring_setup", "rseq", "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": [
+        "ptrace",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "chroot",
+        "setns",
+        "unshare",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "kexec_load",
+        "kexec_file_load",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "bpf",
+        "perf_event_open",
+        "keyctl",
+        "add_key",
+        "request_key",
+        "userfaultfd",
+        "open_by_handle_at",
+        "name_to_handle_at",
+        "process_vm_readv",
+        "process_vm_writev",
+        "acct",
+        "settimeofday",
+        "clock_settime",
+        "adjtimex",
+        "clock_adjtime",
+        "sethostname",
+        "setdomainname",
+        "iopl",
+        "ioperm",
+        "quotactl",
+        "lookup_dcookie",
+        "vmsplice"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "comment": "Explicitly denied container-escape and host-modification syscalls"
+    }
+  ]
+}

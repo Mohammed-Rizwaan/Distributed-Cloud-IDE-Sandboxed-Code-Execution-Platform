@@ -1,11 +1,13 @@
 # Distributed Cloud IDE & Sandboxed Code Execution Platform
 
-A browser-based, zero-latency cloud integrated development environment (IDE) with ephemeral isolated execution environments, virtualized file explorer, Monaco Editor, WebSocket PTY terminal multiplexing, Language Server Protocol (LSP) intelligence, and Yjs CRDT pair-programming.
+A browser-based, low-latency cloud integrated development environment (IDE) featuring Monaco Editor with Language Server Protocol (LSP) intelligence, virtualized file tree, interactive WebSocket PTY terminal (`xterm.js`), real-time multi-user pair programming via Yjs CRDTs, sub-second script execution with incremental streaming, offline WebAssembly execution fallbacks, and hardened ephemeral container sandboxing behind Nginx sticky WebSocket routing.
 
 ## Architecture
-- **Frontend (`frontend/`):** React 18, Vite, Monaco Editor, virtualized file tree, `xterm.js`, Yjs CRDT client, WebAssembly offline runner.
-- **Backend (`backend/`):** Node.js 22, Express, Mongoose (MongoDB with automatic in-memory fallback), WebSocket multiplexer (`/ws/pty`, `/ws/lsp`, `/ws/yjs`), Docker Engine API `ContainerManager` (with local sandbox fallback).
-- **Sandbox (`sandbox/`):** Hardened runtime definitions, seccomp profile, cgroups/namespace resource limits.
+- **Frontend (`frontend/`):** React 18, Vite, `@monaco-editor/react`, `VirtualizedFileTree`, `@xterm/xterm` + `@xterm/addon-fit`, `yjs` CRDT collaboration client, native WebAssembly + Web Worker offline fallback.
+- **Backend (`backend/`):** Node.js 22, Express, Mongoose (MongoDB with automatic in-memory fallback), WebSocket multiplexer (`/ws/pty`, `/ws/lsp`, `/ws/yjs`, `/ws/exec`), Docker Engine API `ContainerManager` (with hardened `local-sandbox` fallback), sub-second `node:vm` script runner, automated security auditor.
+- **Sandbox (`sandbox/`):** Hardened non-root `Dockerfile.sandbox` and OCI `seccomp-profile.json` blocking container-escape syscalls.
+- **Deployment:** `docker-compose.yml`, `nginx.conf` (sticky WebSocket routing with `ip_hash`), and `.github/workflows/ci.yml`.
+- **Docs:** [WORK_DISTRIBUTION.md](docs/WORK_DISTRIBUTION.md)
 
 ## Quick Start
 
@@ -23,8 +25,20 @@ npm install
 npm run dev
 ```
 
-### Tests
+### Testing
 ```powershell
 cd backend
 npm test
 ```
+
+### Production Build
+```powershell
+cd frontend
+npm run build
+```
+
+### Docker Compose Deployment
+```powershell
+docker compose up --build
+```
+The platform is exposed via Nginx on `http://localhost:8080` with sticky WebSocket upgrade routing on `/ws/`.

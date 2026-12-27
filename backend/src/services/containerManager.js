@@ -4,6 +4,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { env } from '../config/env.js';
+import {
+  buildHardenedHostConfig,
+  buildSanitizedEnv,
+  inspectCommandSafety,
+  loadSeccompProfile,
+} from './sandboxPolicy.js';
+import { ptyManager } from './ptyManager.js';
 
 /**
  * Ephemeral Container & Sandbox Lifecycle Manager.
@@ -155,8 +162,8 @@ export class ContainerManager {
 
     if (hasDocker) {
       const limits = template.resourceLimits || {};
-      const memoryBytes = (limits.memoryMb || env.defaultMemoryMb) * 1024 * 1024;
       const containerName = `cloudide-${workspaceId.slice(0, 12)}-${Date.now()}`;
+      const hostConfig = buildHardenedHostConfig(workspaceDir, limits);
 
       const createRes = await this.dockerRequest(
         'POST',
@@ -165,18 +172,10 @@ export class ContainerManager {
           Image: template.dockerImage,
           Cmd: ['sh', '-c', 'tail -f /dev/null'],
           WorkingDir: '/workspace',
+          User: '1000:1000',
           NetworkDisabled: limits.networkDisabled !== false,
-          HostConfig: {
-            Binds: [`${workspaceDir}:/workspace:rw`],
-            Memory: memoryBytes,
-            MemorySwap: memoryBytes,
-            CpuPeriod: 100000,
-            CpuQuota: limits.cpuQuota || env.defaultCpuQuota,
-            PidsLimit: limits.pidsLimit || env.defaultPidsLimit,
-            CapDrop: ['ALL'],
-            SecurityOpt: ['no-new-privileges:true'],
-            NetworkMode: limits.networkDisabled !== false ? 'none' : 'bridge',
-          },
+          Env: ['HOME=/workspace', 'NODE_ENV=sandbox', 'PYTHONDONTWRITEBYTECODE=1'],
+          HostConfig: hostConfig,
         }
       );
 
@@ -188,6 +187,15 @@ export class ContainerManager {
           mode: 'docker',
           workspaceDir,
           template,
+          securityPolicy: {
+            memoryMb: Math.round(hostConfig.Memory / (1024 * 1024)),
+            cpuQuota: hostConfig.CpuQuota,
+            pidsLimit: hostConfig.PidsLimit,
+            networkMode: hostConfig.NetworkMode,
+            readonlyRootfs: hostConfig.ReadonlyRootfs,
+            capDrop: hostConfig.CapDrop,
+            seccompLoaded: loadSeccompProfile().valid,
+          },
           createdAt: new Date().toISOString(),
         };
         this.activeEnvironments.set(workspaceId, record);
@@ -196,12 +204,23 @@ export class ContainerManager {
     }
 
     // Local isolated sandbox fallback (used when Docker daemon is not running)
+    const seccomp = loadSeccompProfile();
     const containerId = `sandbox-${crypto.randomUUID().slice(0, 12)}`;
     const record = {
       containerId,
       mode: 'local-sandbox',
       workspaceDir,
       template,
+      securityPolicy: {
+        memoryMb: template.resourceLimits?.memoryMb || env.defaultMemoryMb,
+        cpuQuota: template.resourceLimits?.cpuQuota || env.defaultCpuQuota,
+        pidsLimit: template.resourceLimits?.pidsLimit || env.defaultPidsLimit,
+        networkMode: 'none',
+        readonlyRootfs: true,
+        capDrop: ['ALL'],
+        seccompLoaded: seccomp.valid,
+        sanitizedEnv: true,
+      },
       createdAt: new Date().toISOString(),
     };
     this.activeEnvironments.set(workspaceId, record);
@@ -224,6 +243,19 @@ export class ContainerManager {
 
     const timeoutMs = options.timeoutMs || env.sandboxTimeoutMs;
     const started = Date.now();
+
+    const safety = inspectCommandSafety(command);
+    if (!safety.safe) {
+      return {
+        exitCode: 126,
+        stdout: '',
+        stderr: `Blocked by sandbox security policy: ${safety.violations.join(', ')}`,
+        durationMs: Date.now() - started,
+        timedOut: false,
+        blocked: true,
+        mode: envRecord.mode,
+      };
+    }
 
     if (envRecord.mode === 'docker') {
       const execCreate = await this.dockerRequest(
@@ -265,11 +297,7 @@ export class ContainerManager {
       const child = spawn(command, {
         cwd: envRecord.workspaceDir,
         shell: true,
-        env: {
-          PATH: process.env.PATH,
-          NODE_ENV: 'sandbox',
-          HOME: envRecord.workspaceDir,
-        },
+        env: buildSanitizedEnv(envRecord.workspaceDir),
         windowsHide: true,
       });
 
@@ -323,6 +351,7 @@ export class ContainerManager {
    * @returns {Promise<boolean>}
    */
   async stopEnvironment(workspaceId) {
+    ptyManager.killWorkspaceSessions(workspaceId);
     const envRecord = this.activeEnvironments.get(workspaceId);
     if (!envRecord) return false;
 
@@ -355,6 +384,7 @@ export class ContainerManager {
    * @returns {Promise<void>}
    */
   async cleanupAll() {
+    ptyManager.killAll();
     const ids = Array.from(this.activeEnvironments.keys());
     await Promise.all(ids.map((id) => this.stopEnvironment(id)));
   }

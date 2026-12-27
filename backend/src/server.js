@@ -4,6 +4,7 @@ import { connectDatabase, disconnectDatabase } from './config/db.js';
 import { seedTemplates } from './services/workspaceStore.js';
 import { containerManager } from './services/containerManager.js';
 import { createApp } from './app.js';
+import { attachWebSocketRouter } from './ws/wsRouter.js';
 
 async function bootstrap() {
   const dbInfo = await connectDatabase();
@@ -12,10 +13,11 @@ async function bootstrap() {
 
   const app = createApp();
   const server = http.createServer(app);
+  attachWebSocketRouter(server);
 
   server.listen(env.port, () => {
     console.log(
-      `[cloud-ide-backend] Listening on http://localhost:${env.port} | DB: ${dbInfo.mode} | Sandbox: ${dockerReady ? 'docker' : 'local-sandbox'}`
+      `[cloud-ide-backend] Listening on http://localhost:${env.port} | DB: ${dbInfo.mode} | Sandbox: ${dockerReady ? 'docker' : 'local-sandbox'} | WS: /ws/pty, /ws/lsp, /ws/yjs, /ws/exec`
     );
   });
 

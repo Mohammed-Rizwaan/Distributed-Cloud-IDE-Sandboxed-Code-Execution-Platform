@@ -1,0 +1,16 @@
+{
+  "name": "cloud-ide-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Distributed Cloud IDE & Sandboxed Code Execution Platform",
+  "type": "module",
+  "scripts": {
+    "dev:full": "node scripts/dev-full.mjs",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "test": "npm --prefix backend test",
+    "build": "npm --prefix frontend run build",
+    "test:all": "npm --prefix backend test && npm --prefix frontend run build"
+  }
+}

@@ -1,0 +1,20 @@
+FROM node:22-alpine
+
+# Install minimal multi-language toolchains for sandboxed execution
+RUN apk add --no-cache python3 g++ musl-dev bash coreutils \
+    && addgroup -g 1000 -S sandbox \
+    && adduser -u 1000 -S sandbox -G sandbox \
+    && mkdir -p /workspace \
+    && chown -R sandbox:sandbox /workspace
+
+WORKDIR /workspace
+
+# Drop root privileges; all user code executes as UID/GID 1000
+USER sandbox:sandbox
+
+ENV HOME=/workspace \
+    NODE_ENV=sandbox \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+CMD ["sh", "-c", "tail -f /dev/null"]

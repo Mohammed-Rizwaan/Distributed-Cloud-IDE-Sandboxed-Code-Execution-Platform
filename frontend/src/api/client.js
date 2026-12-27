@@ -38,4 +38,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ command }),
     }),
+  executeScript: (payload) =>
+    request('/runner/execute', { method: 'POST', body: JSON.stringify(payload) }),
+  runSecurityAudit: () => request('/runner/security-audit'),
 };
